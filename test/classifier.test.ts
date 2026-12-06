@@ -383,11 +383,9 @@ describe("classifier 决策器封装", () => {
 			{
 				apiKey: "secret",
 				fetch: (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-					const headers = (init?.headers ?? {}) as Record<string, string>;
-					const authKey = Object.keys(headers).find((key) => key.toLowerCase() === "authorization");
 					requests.push({
 						url: String(input),
-						auth: authKey ? headers[authKey] : undefined,
+						auth: new Headers(init?.headers).get("authorization") ?? undefined,
 						body: JSON.parse(String(init?.body)) as Record<string, unknown>,
 					});
 					return new Response(

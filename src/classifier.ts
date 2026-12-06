@@ -9,10 +9,8 @@ import type {
 	Message,
 	ModelsClassifierOptions,
 } from "@earendil-works/pi-ai";
-import { classify as classifyCloudflareSystemOne } from "@earendil-works/pi-ai/api/cloudflare-workers-ai-system-one";
-import { classify as classifyOpenAIDecisions } from "@earendil-works/pi-ai/api/openai-decisions";
-import { classify as classifyTypesafeSystemOne } from "@earendil-works/pi-ai/api/typesafe-system-one";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { CUSTOM_CLASSIFIER_IMPLEMENTATIONS } from "./classifier-transport.ts";
 
 export interface ClassifierLookupRegistry {
 	findOfType(type: "classifier", provider: string, modelId: string): ClassifierModel<ClassifierApi> | undefined;
@@ -224,17 +222,6 @@ export async function probeClassifier(params: {
 	}
 }
 
-/**
- * 自定义端点各协议对应的分类器实现。
- * Pi 运行时仅在提供商注册配置提供 classifiers 时才启用 classify（内置提供商自带实现，自定义提供商没有），
- * 缺少时 classify 调用返回 “Provider … does not support classification”。
- */
-const CUSTOM_CLASSIFIER_IMPLEMENTATIONS = {
-	"typesafe-system-one": { classify: classifyTypesafeSystemOne },
-	"cloudflare-workers-ai-system-one": { classify: classifyCloudflareSystemOne },
-	"openai-decisions": { classify: classifyOpenAIDecisions },
-} as const;
-
 /** 根据自定义端点配置注册专用的 Classifier Provider（仅在用户显式配置 customEndpoint 时调用） */
 export function registerCustomClassifierEndpoint(
 	pi: Pick<ExtensionAPI, "registerProvider">,
@@ -251,6 +238,7 @@ export function registerCustomClassifierEndpoint(
 		baseUrl,
 		apiKey: resolveClassifierApiKeyReference(custom),
 		authHeader: true,
+		// Pi 运行时仅在注册配置提供 classifiers 时才为自定义提供商启用 classify
 		classifiers: CUSTOM_CLASSIFIER_IMPLEMENTATIONS,
 		models: [
 			{

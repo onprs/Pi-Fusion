@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -204,6 +204,29 @@ function createHarness(root: string, options?: { withBranchState?: boolean }): H
 describe("index 扩展集成与命令冒烟测试", () => {
 	let root: string;
 	let prevAgentDir: string | undefined;
+
+	it("源码的运行时依赖只使用 Pi 扩展加载器设置别名的入口", () => {
+		// Pi 加载扩展时按别名表解析依赖；npm 安装布局下没有自己的 node_modules，未设置别名的子路径无法解析
+		const aliased = new Set([
+			"@earendil-works/pi-coding-agent",
+			"@earendil-works/pi-agent-core",
+			"@earendil-works/pi-tui",
+			"@earendil-works/pi-ai",
+			"@earendil-works/pi-ai/compat",
+			"@earendil-works/pi-ai/models",
+			"@earendil-works/pi-ai/oauth",
+			"@earendil-works/pi-ai/providers/all",
+		]);
+		const srcDir = join(import.meta.dirname, "..", "src");
+		for (const file of readdirSync(srcDir)) {
+			if (!file.endsWith(".ts")) continue;
+			const content = readFileSync(join(srcDir, file), "utf8");
+			const specifiers = [...content.matchAll(/^\s*import\s+(?!type\s)[^;]*?from\s+"(@earendil-works\/[^"]+)"/gm)]
+				.map((match) => match[1]!)
+				.filter((specifier) => !aliased.has(specifier));
+			assert.deepEqual(specifiers, [], `${file} 引用了未设置别名的依赖入口`);
+		}
+	});
 
 	beforeEach(() => {
 		root = mkdtempSync(join(tmpdir(), "pi-fusion-ext-"));
