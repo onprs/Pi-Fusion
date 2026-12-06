@@ -3,6 +3,7 @@ import type { ModelRoute, ModelRouteRequest } from "@earendil-works/pi-coding-ag
 import {
 	buildCandidatePool,
 	estimateUsedTokensFromMessages,
+	isManualPool,
 	pickDefaultOrFallbackCandidate,
 	pickDirectCandidate,
 } from "./catalog.ts";
@@ -188,7 +189,11 @@ export async function routeRequest(
 	});
 
 	if (pool.allResolved.length === 0) {
-		throw new Error("未找到任何已配置凭据且可用的物理模型，请检查模型与凭据设置");
+		throw new Error(
+			isManualPool(config) && config.models.length === 0
+				? "候选池为空：请在 /fusion 的模型分区添加模型，或开启自动发现"
+				: "未找到任何已配置凭据且可用的物理模型，请检查模型与凭据设置",
+		);
 	}
 
 	// 路由器停用时始终派发默认/回退模型，不写入路由状态，保持会话中已有状态不变

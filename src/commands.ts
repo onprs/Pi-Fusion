@@ -1,6 +1,6 @@
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { buildCandidatePool, discoverCandidatesFromRegistry, inferFamilyProfile, isVirtualCatalogModel } from "./catalog.ts";
+import { buildCandidatePool, discoverCandidatesFromRegistry, inferFamilyProfile, isManualPool, isVirtualCatalogModel } from "./catalog.ts";
 import {
 	buildClassifierContext,
 	buildClassifierInputSummary,
@@ -760,7 +760,7 @@ function listManagedModels(
 ): { entries: ManagedModelEntry[]; discovered: boolean } {
 	const available = ctx.modelRegistry.getAvailable();
 	const availableKeys = new Set(available.map((m) => modelKey(m.provider, m.id)));
-	if (config.models.length > 0) {
+	if (isManualPool(config)) {
 		return {
 			entries: config.models.map((profile) => {
 				const key = modelKey(profile.provider, profile.id);
@@ -949,8 +949,9 @@ function removeModelFromPool(
 	if (!entry) return false;
 
 	if (discovered) {
+		// 自动发现状态下移除：把候选池固定为其余模型，并关闭自动发现，删空后不再拉回
 		const others = entries.filter((candidate) => candidate.key !== key).map((candidate) => ({ ...candidate.profile }));
-		return applyConfigPatch(ctx, runtime, { models: others }, undefined, scope) !== undefined;
+		return applyConfigPatch(ctx, runtime, { models: others, autoDiscover: false }, undefined, scope) !== undefined;
 	}
 
 	try {
@@ -962,8 +963,6 @@ function removeModelFromPool(
 		}
 		if (reloaded.models.some((model) => modelKey(model.provider, model.id) === key)) {
 			sendCommandOutput(ctx, `已从${scopeLabel(scope)}配置移除 ${key}，另一层配置仍定义了该模型。`, "warning");
-		} else if (reloaded.models.length === 0) {
-			sendCommandOutput(ctx, "候选池已清空，已恢复自动发现。", "info");
 		}
 		return true;
 	} catch (error) {
@@ -1864,6 +1863,7 @@ async function openFusionHub(
 			// ── 分区 3：模型 ──
 			const { entries: managedEntries } = listManagedModels(ctx, config);
 			const addableCount = listAddableModels(ctx, config).length;
+			const autoDiscoverOn = !isManualPool(config);
 			const duplicatedIds = new Set(
 				managedEntries.map((e) => e.profile.id).filter((id) => managedEntries.filter((e) => e.profile.id === id).length > 1),
 			);
@@ -1925,6 +1925,30 @@ async function openFusionHub(
 					hint: `从 Pi 模型列表选择（${addableCount} 个可添加）`,
 					onActivate: async () => {
 						await promptAddModel(ctx, runtime, scopeRef.value);
+					},
+				},
+				{
+					id: "autoDiscover",
+					label: "自动发现",
+					value: autoDiscoverOn ? "开启" : "关闭",
+					valueTone: autoDiscoverOn ? "success" : "dim",
+					hint: autoDiscoverOn
+						? "候选池为空时使用全部已认证模型"
+						: config.models.length > 0
+							? "候选池非空时使用配置列表"
+							: "候选池为空时不使用任何模型",
+					allowSpace: true,
+					onActivate: () => {
+						if (config.models.length > 0) {
+							sendCommandOutput(ctx, "候选池非空时使用配置列表；如需自动发现，请先移除全部模型。", "info");
+							return;
+						}
+						void savePatch({ autoDiscover: !autoDiscoverOn }, () => {
+							const next = runtime.getLoadedConfig().config;
+							if (!autoDiscoverOn && isManualPool(next)) {
+								sendCommandOutput(ctx, "另一层配置仍定义了候选模型，自动发现未生效。", "warning");
+							}
+						});
 					},
 				},
 				...managedEntries.map((entry): WorkspaceItem => {

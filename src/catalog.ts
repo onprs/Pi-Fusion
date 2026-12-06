@@ -117,6 +117,14 @@ export function fitsContextWindow(
 	return usedTokens + reserve + headroom <= contextWindow;
 }
 
+/**
+ * 候选池是否使用配置中的模型列表（手动模式）。
+ * 配置了模型，或显式关闭自动发现时为手动模式；否则候选池由自动发现填充
+ */
+export function isManualPool(config: Pick<FusionRouterConfig, "models" | "autoDiscover">): boolean {
+	return config.models.length > 0 || config.autoDiscover === false;
+}
+
 /** 解析并过滤候选模型池 */
 export function buildCandidatePool(params: {
 	modelRegistry: Pick<ModelRegistry, "find" | "getAvailable" | "hasConfiguredAuth">;
@@ -133,7 +141,7 @@ export function buildCandidatePool(params: {
 
 	let discoveredFromRegistry = false;
 	let profiles: CandidateModelProfile[];
-	if (config.models.length > 0) {
+	if (isManualPool(config)) {
 		profiles = config.models.filter((p) => p.enabled);
 	} else {
 		discoveredFromRegistry = true;

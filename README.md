@@ -72,7 +72,7 @@ pi -e ./src/index.ts --model router/fusion
 - `/fusion config`：打开控制中心的「策略」分区
 - `/fusion status`：查看当前路由状态、决策模型、冷却中的模型与配置文件路径
 - `/fusion explain`：查看最近一次路由决策详情（触发原因、推荐模型、置信度、切换收益与耗时）
-- `/fusion models`：打开控制中心的「模型」分区（从 Pi 模型列表添加模型，按 Del 移除模型，空格键启停模型，回车编辑优先级、成本档位、思考强度、擅长场景、不适用场景与显示名称）
+- `/fusion models`：打开控制中心的「模型」分区（从 Pi 模型列表添加模型，按 Del 移除模型，空格键启停模型，回车编辑优先级、成本档位、思考强度、擅长场景、不适用场景与显示名称；候选池为空时可用「自动发现」切换是否使用全部已认证模型）
 - `/fusion models list`：列出候选模型池及健康状态
 - `/fusion models import`：导入当前已认证物理模型至配置文件
 - `/fusion models enable|disable <provider/model>`：启用或停用候选模型

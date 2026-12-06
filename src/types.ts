@@ -118,6 +118,11 @@ export interface FusionRouterConfig {
 	virtualModel: VirtualModelConfig;
 	classifier: ClassifierConfig;
 	models: CandidateModelProfile[];
+	/**
+	 * 候选池为空时是否自动使用全部已认证物理模型。
+	 * 默认开启（未配置候选模型时自动发现）；关闭时候选池为空即不使用任何模型
+	 */
+	autoDiscover: boolean;
 	defaultModel?: string;
 	fallbackChain: string[];
 	efforts: Record<string, string>;
@@ -147,6 +152,7 @@ export type PartialFusionRouterConfig = {
 		fallbackChain?: ClassifierRef[];
 	};
 	models?: CandidateModelPatch[];
+	autoDiscover?: boolean;
 	defaultModel?: string;
 	fallbackChain?: string[];
 	efforts?: Record<string, string>;

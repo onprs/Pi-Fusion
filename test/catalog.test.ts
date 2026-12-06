@@ -53,6 +53,27 @@ describe("catalog 候选模型池与容量守卫", () => {
 		assert.equal(pool.forDecision.length, 16);
 	});
 
+	it("候选池为空且关闭自动发现时不使用任何模型，开启时自动发现全部模型", () => {
+		const models = [makeModel("anthropic", "claude-opus-4-5"), makeModel("openai", "gpt-5")];
+		const registry = {
+			getAvailable: () => models,
+			find: (p: string, id: string) => models.find((m) => m.provider === p && m.id === id),
+			hasConfiguredAuth: () => true,
+		};
+
+		const manual = createDefaultConfig();
+		manual.models = [];
+		manual.autoDiscover = false;
+		const emptyPool = buildCandidatePool({ modelRegistry: registry, config: manual, healthTracker: new ModelHealthTracker() });
+		assert.equal(emptyPool.discoveredFromRegistry, false);
+		assert.equal(emptyPool.allResolved.length, 0);
+
+		const auto = createDefaultConfig();
+		const autoPool = buildCandidatePool({ modelRegistry: registry, config: auto, healthTracker: new ModelHealthTracker() });
+		assert.equal(autoPool.discoveredFromRegistry, true);
+		assert.equal(autoPool.allResolved.length, 2);
+	});
+
 	it("已用 Token 超过上限时排除小窗口模型，全部超限时触发防死锁兜底", () => {
 		const small = makeModel("provider-a", "small-32k", { contextWindow: 32_000, maxTokens: 4_096 });
 		const large = makeModel("provider-b", "large-200k", { contextWindow: 200_000, maxTokens: 16_384 });

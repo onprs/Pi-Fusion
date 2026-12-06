@@ -551,8 +551,8 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		await h.run("models");
 
 		assert.equal(h.notifications.some((n) => n.includes("项目配置未定义 anthropic/claude-opus-4-5")), true);
-		assert.equal(h.notifications.some((n) => n.includes("候选池已清空，已恢复自动发现")), true);
-		assert.equal(h.readJson(h.globalPath).models, undefined);
+		// 全局层删空后候选池保持为空并关闭自动发现，模型不会被重新拉回
+		assert.deepEqual(h.readJson(h.globalPath), { models: [], autoDiscover: false });
 		// 项目层未被写入
 		assert.deepEqual(h.readJson(h.projectPath), { mode: "auto" });
 	});
@@ -565,8 +565,46 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		h.selectAnswers.push(byPrefix("模型（"), byPrefix("gpt-4o-mini"), byPrefix("移除"), "返回分区列表", undefined);
 		await h.run("models");
 
-		const models = h.readJson(h.globalPath).models as Array<Record<string, unknown>>;
+		const saved = h.readJson(h.globalPath);
+		const models = saved.models as Array<Record<string, unknown>>;
 		assert.deepEqual(models.map((m) => `${m.provider}/${m.id}`), ["anthropic/claude-opus-4-5"]);
+		assert.equal(saved.autoDiscover, false);
+	});
+
+	it("删空候选池后模型不会回来；开启自动发现后重新使用全部已认证模型", async () => {
+		writeProjectModels();
+		const h = createHarness(root);
+		await h.startSession();
+
+		const byPrefix = (prefix: string) => (options: string[]) => options.find((o) => o.startsWith(prefix));
+		h.selectAnswers.push(
+			byPrefix("模型（"),
+			byPrefix("gpt-4o-mini"),
+			byPrefix("移除"),
+			byPrefix("claude-opus-4-5"),
+			byPrefix("移除"),
+			"返回分区列表",
+			undefined,
+		);
+		await h.run("models");
+
+		// 删空后候选池为空，不会自动拉回任何模型
+		const emptied = h.readJson(h.projectPath);
+		assert.deepEqual(emptied.models, []);
+		assert.equal(emptied.autoDiscover, false);
+		await h.run("models list");
+		assert.match(h.notifications.at(-1) ?? "", /当前没有可用的已认证物理模型/);
+		await h.run("status");
+		assert.match(h.notifications.at(-1) ?? "", /候选物理池: 共 0 个/);
+
+		// 开启自动发现后重新使用全部已认证模型
+		h.selectAnswers.push(byPrefix("模型（"), byPrefix("自动发现"), "返回分区列表", undefined);
+		await h.run("models");
+		assert.equal(h.readJson(h.projectPath).autoDiscover, true);
+		await h.run("models list");
+		const listing = h.notifications.at(-1) ?? "";
+		assert.match(listing, /claude-opus-4-5/);
+		assert.match(listing, /gpt-4o-mini/);
 	});
 
 	it("交互式切换决策分类器并配置、清除自定义决策端点", async () => {
@@ -878,9 +916,9 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		const firstListRowIndex = frames[0]!.findIndex((l) => l.includes("默认回退模型"));
 		assert.ok(firstListRowIndex >= 0);
 		assert.equal(frames[1]![firstListRowIndex]!.includes("默认回退模型"), true);
-		// 第 3 帧滚动推进后，「默认回退模型」滚出顶部，底栏显示 11/18 ↕（14 个自动发现模型 + 4 个操作）
+		// 第 3 帧滚动推进后，「默认回退模型」滚出顶部，底栏显示 11/19 ↕（14 个自动发现模型 + 5 个操作）
 		assert.equal(frames[2]![firstListRowIndex]!.includes("默认回退模型"), false);
-		assert.equal(frames[2]!.some((l) => l.includes("11/18 ↕")), true);
+		assert.equal(frames[2]!.some((l) => l.includes("11/19 ↕")), true);
 	});
 
 	it("TUI 模型页按 Del 移除候选模型", async () => {
@@ -914,10 +952,10 @@ describe("index 扩展集成与命令冒烟测试", () => {
 				},
 			);
 
-			// 切到模型页，选中第一个模型行（默认回退模型、备用回退链、导入、添加之后）并按 Del
+			// 切到模型页，选中第一个模型行（默认回退模型、备用回退链、导入、添加、自动发现之后）并按 Del
 			comp.handleInput("3");
 			before = comp.render(100);
-			for (let i = 0; i < 4; i++) comp.handleInput("\x1b[B");
+			for (let i = 0; i < 5; i++) comp.handleInput("\x1b[B");
 			comp.handleInput("\x1b[3~");
 			await new Promise((resolve) => setTimeout(resolve, 10));
 			after = comp.render(100);

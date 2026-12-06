@@ -40,6 +40,7 @@ Pi-Fusion 通过 `pi.registerVirtualModel` 注册虚拟模型（默认 `router/f
 - 对象字段逐键合并，标量与普通数组整体替换。
 - `models` 按 `provider/id` 合并：已存在的模型只覆盖该层显式写出的字段（例如项目层只写 `enabled: false` 时保留全局画像），新模型追加。
 - `classifier.customEndpoint` 为 `null` 时清除下层的自定义端点，`customEndpoint.apiKeyEnv` 为空字符串时清除旧密钥变量名；`defaultModel` 为空字符串时清除默认模型；候选模型的 `defaultThinking` 为 `null` 时清除该字段。
+- `autoDiscover`（默认 `true`）只在候选池为空时生效：`models` 非空或 `autoDiscover` 为 `false` 时使用配置列表（手动模式，`isManualPool`），否则由自动发现填充全部已认证物理模型。
 
 ### 写入
 
@@ -52,13 +53,13 @@ Pi-Fusion 通过 `pi.registerVirtualModel` 注册虚拟模型（默认 `router/f
 
 默认写入范围：存在项目配置时写项目层，否则写全局层。候选池处于自动发现状态时修改单个模型，会先把当前发现结果写入配置，保证候选池其余部分不变。
 
-移除候选模型走 `index.ts` 的 `removeModelFromConfig` → `removeModelFromLayer`：只删除目标层级文件中的该条目，不改其他层级与其他字段；该层未定义该模型时不写入并提示切换保存位置。自动发现状态下移除模型时，把候选池固定为其余模型。
+移除候选模型走 `index.ts` 的 `removeModelFromConfig` → `removeModelFromLayer`：只删除目标层级文件中的该条目，不改其他层级与其他字段；该层未定义该模型时不写入并提示切换保存位置。删空时保留 `models: []` 并写入 `autoDiscover: false`，候选池保持为空，不会被自动发现拉回。自动发现状态下移除模型时，把候选池固定为其余模型并关闭自动发现。候选池为空且未开启自动发现时，路由请求直接报错并提示添加模型或开启自动发现。
 
 ## 候选池
 
 `buildCandidatePool` 每次路由时构建：
 
-1. `config.models` 非空时使用其中 `enabled` 的模型，否则从 `getAvailable()` 自动发现全部物理模型（排除 `pi-virtual`）。候选池不设数量上限。控制中心「模型」分区的「添加模型」列出不在候选池中的已认证物理模型，选中后按家族启发式生成画像并通过 `buildModelChangePatch` 写入（自动发现状态下先写入当前发现结果）；选中模型按 Del 或在编辑面板选择「移除」可删除该模型。
+1. 手动模式（`config.models` 非空或 `autoDiscover` 为 `false`）使用配置中 `enabled` 的模型，否则从 `getAvailable()` 自动发现全部物理模型（排除 `pi-virtual`）。候选池不设数量上限。控制中心「模型」分区的「添加模型」列出不在候选池中的已认证物理模型，选中后按家族启发式生成画像并通过 `buildModelChangePatch` 写入（自动发现状态下先写入当前发现结果）；选中模型按 Del 或在编辑面板选择「移除」可删除该模型。
 2. 仅保留已认证的物理模型，并用家族启发式补全空的 `specialty` 与上下文参数。
 3. 过滤冷却中的模型；全部冷却时保留全量兜底。
 4. 按已用 Token 过滤上下文窗口不足的模型；全部不足时保留健康列表交给 Pi 原生 Compaction。

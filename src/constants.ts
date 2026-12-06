@@ -91,6 +91,7 @@ export const DEFAULT_FUSION_ROUTER_CONFIG: FusionRouterConfig = {
 		fallbackChain: [],
 	},
 	models: [],
+	autoDiscover: true,
 	fallbackChain: [],
 	efforts: { ...DEFAULT_EFFORTS },
 	thinkingMode: "auto",

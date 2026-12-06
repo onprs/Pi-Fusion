@@ -101,6 +101,7 @@ export function createDefaultConfig(): FusionRouterConfig {
 			fallbackChain: [],
 		},
 		models: [],
+		autoDiscover: DEFAULT_FUSION_ROUTER_CONFIG.autoDiscover,
 		fallbackChain: [],
 		efforts: { ...DEFAULT_EFFORTS },
 		thinkingMode: DEFAULT_FUSION_ROUTER_CONFIG.thinkingMode,
@@ -506,6 +507,7 @@ export function mergeAndValidateConfig(
 	if (Array.isArray(patch.models)) {
 		next.models = mergeCandidateArrays(next.models, patch.models, warnings);
 	}
+	if (typeof patch.autoDiscover === "boolean") next.autoDiscover = patch.autoDiscover;
 
 	if (typeof patch.defaultModel === "string") {
 		const trimmed = patch.defaultModel.trim();
@@ -781,8 +783,9 @@ export function removeModelFromLayer(
 	const next = models.filter((entry) => !(isPlainObject(entry) && rawModelKey(entry) === key));
 	if (next.length === models.length) return false;
 
-	if (next.length === 0) delete layer.models;
-	else layer.models = next;
+	// 删空后候选池保持为空：保留 models 空数组并关闭自动发现，避免模型被重新拉回
+	layer.models = next;
+	if (next.length === 0) layer.autoDiscover = false;
 	writeJsonFileAtomic(targetPath, layer);
 	return true;
 }

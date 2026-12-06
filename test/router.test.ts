@@ -53,6 +53,39 @@ function makeVirtualModel(): Model<Api> {
 }
 
 describe("router 核心路由引擎", () => {
+	it("候选池被清空且关闭自动发现时拒绝路由并提示添加模型", async () => {
+		const sonnet = makeChatModel("anthropic", "claude-sonnet-4-5");
+		const cfg = createDefaultConfig();
+		cfg.models = [];
+		cfg.autoDiscover = false;
+
+		await assert.rejects(
+			routeRequest(
+				{
+					model: makeVirtualModel(),
+					thinkingLevel: "medium",
+					reason: "user",
+					messages: [{ role: "user", content: "设计分布式锁架构", timestamp: 1 }],
+				},
+				{
+					modelRegistry: {
+						getAvailable: () => [sonnet],
+						find: (p, id) => [sonnet].find((m) => m.provider === p && m.id === id),
+						hasConfiguredAuth: () => true,
+						findOfType: () => undefined,
+						getAvailableOfType: async () => [],
+						classify: async (): Promise<ClassifierResult> => {
+							throw new Error("不应调用分类器");
+						},
+					},
+					config: cfg,
+					healthTracker: new ModelHealthTracker(),
+				},
+			),
+			/候选池为空：请在 \/fusion 的模型分区添加模型，或开启自动发现/,
+		);
+	});
+
 	it("user 首次请求调用 Classifier 并写入路由状态", async () => {
 		const sonnet = makeChatModel("anthropic", "claude-sonnet-4-5");
 		const opus = makeChatModel("anthropic", "claude-opus-4-5");

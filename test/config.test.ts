@@ -249,10 +249,12 @@ describe("config 配置系统", () => {
 			assert.equal(removeModelFromLayer("openai", "gpt-5", { scope: "global", agentDir }), false);
 			assert.equal(readFileSync(globalPath, "utf8"), before);
 
-			// 删除最后一个条目时移除 models 字段
+			// 删除最后一个条目时候选池保持为空：保留空数组并关闭自动发现
 			assert.equal(removeModelFromLayer("google", "gemini-2.5-flash", { scope: "global", agentDir }), true);
 			const emptied = JSON.parse(readFileSync(globalPath, "utf8")) as Record<string, unknown>;
-			assert.equal("models" in emptied, false);
+			assert.deepEqual(emptied.models, []);
+			assert.equal(emptied.autoDiscover, false);
+			assert.equal(emptied.preferences, "保留的偏好");
 
 			// JSON 损坏时抛出错误并保留原文件
 			writeFileSync(globalPath, "{ invalid json", "utf8");
