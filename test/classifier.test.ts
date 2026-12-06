@@ -14,6 +14,7 @@ import {
 	registerCustomClassifierEndpoint,
 	resolveClassifierApiKeyEnv,
 	resolveClassifierApiKeyReference,
+	resolveClassifierApiKeyValue,
 	resolveClassifierChain,
 	resolveCustomClassifierTarget,
 	runClassifierDecision,
@@ -401,6 +402,43 @@ describe("classifier 决策器封装", () => {
 		assert.equal(requests[0]?.url, "https://classifier.example.com/v1/systemone");
 		assert.equal(requests[0]?.auth, "Bearer secret");
 		assert.equal(requests[0]?.body.model, "subq-snap-latest");
+	});
+
+	it("自定义端点注册优先使用直接保存的密钥", () => {
+		const cfg = createDefaultConfig();
+		cfg.classifier.model = "subq-snap-latest";
+		cfg.classifier.customEndpoint = {
+			baseUrl: "https://classifier.example.com/v1",
+			apiKeyEnv: "MY_KEY",
+			apiKey: "sk-test-direct-key",
+		};
+
+		let registered: ProviderConfig | undefined;
+		registerCustomClassifierEndpoint(
+			{
+				registerProvider: ((_providerId: string, config: ProviderConfig) => {
+					registered = config;
+				}) as never,
+			},
+			cfg,
+		);
+		assert.equal(registered?.apiKey, "sk-test-direct-key");
+
+		// 未保存密钥时回退到环境变量引用
+		cfg.classifier.customEndpoint = { baseUrl: "https://classifier.example.com/v1", apiKeyEnv: "MY_KEY" };
+		registerCustomClassifierEndpoint(
+			{
+				registerProvider: ((_providerId: string, config: ProviderConfig) => {
+					registered = config;
+				}) as never,
+			},
+			cfg,
+		);
+		assert.equal(registered?.apiKey, "$MY_KEY");
+
+		assert.equal(resolveClassifierApiKeyValue({ apiKey: "sk-test-direct-key", apiKeyEnv: "MY_KEY" }, { MY_KEY: "env" }), "sk-test-direct-key");
+		assert.equal(resolveClassifierApiKeyValue({ apiKeyEnv: "MY_KEY" }, { MY_KEY: "env" }), "env");
+		assert.equal(resolveClassifierApiKeyValue({}, {}), undefined);
 	});
 
 	it("从 System One 端点读取模型列表，异常时回退为空列表", async () => {

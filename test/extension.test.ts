@@ -160,7 +160,8 @@ function createHarness(root: string, options?: { withBranchState?: boolean }): H
 			getAvailable: () => [opus, mini],
 			find: (p: string, id: string) => [opus, mini].find((m) => m.provider === p && m.id === id),
 			hasConfiguredAuth: () => true,
-			findOfType: () => jev,
+			// 仅内置 typesafe 分类器在注册表中可见；自定义端点只有在凭据可用时才进入分类器链
+			findOfType: (_type: "classifier", provider: string) => (provider === "typesafe" ? jev : undefined),
 			getAvailableOfType: async () => [jev],
 			classify: async (): Promise<ClassifierResult> => ({
 				api: jev.api,
@@ -699,7 +700,8 @@ describe("index 扩展集成与命令冒烟测试", () => {
 				"jev/jev-1.14",
 				byPrefix("协议"),
 				"OpenAI Decisions",
-				byPrefix("密钥变量"),
+				byPrefix("密钥："),
+				byPrefix("改用环境变量"),
 				byPrefix("超时"),
 				byPrefix("最低置信度"),
 				"返回分区列表",
@@ -1059,8 +1061,14 @@ describe("index 扩展集成与命令冒烟测试", () => {
 					},
 				);
 
-				if (stage > 1) {
+				if (stage === 2) {
 					// 端点模型列表面板：回车选择第一个模型
+					comp.handleInput("\r");
+					return result;
+				}
+				if (stage === 3) {
+					// 密钥面板：下移选中「改用环境变量」并回车
+					comp.handleInput("\x1b[B");
 					comp.handleInput("\r");
 					return result;
 				}
@@ -1077,7 +1085,7 @@ describe("index 扩展集成与命令冒烟测试", () => {
 				comp.handleInput("\x1b[B");
 				comp.handleInput("\r");
 				await tick();
-				// 选中「密钥变量」并回车填写变量名
+				// 选中「密钥」并回车，在密钥面板选择「改用环境变量」
 				comp.handleInput("\x1b[B");
 				comp.handleInput("\x1b[B");
 				comp.handleInput("\r");
@@ -1103,7 +1111,7 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		assert.equal(configured.some((l) => l.includes("https://classifier.example.com/v1")), true);
 		assert.equal(configured.some((l) => l.includes("协议") && l.includes("System One")), true);
 		assert.equal(
-			configured.some((l) => l.includes("密钥变量") && l.includes("CLASSIFIER_API_KEY") && l.includes("未设置")),
+			configured.some((l) => /^\s*(?:▸\s*)?密钥\s/.test(l) && l.includes("CLASSIFIER_API_KEY") && l.includes("未设置")),
 			true,
 		);
 		assert.equal(final.some((l) => l.includes("jev/jev-latest")), true);
@@ -1117,6 +1125,128 @@ describe("index 扩展集成与命令冒烟测试", () => {
 			importFromPiClassifier: false,
 			apiKeyEnv: "MY_DECISION_KEY",
 		});
+	});
+
+	it("决策页可直接填写密钥，密钥只写入全局配置且不出现在提示中", async () => {
+		const h = createHarness(root);
+		await h.startSession();
+
+		const byPrefix = (prefix: string) => (options: string[]) => options.find((o) => o.startsWith(prefix));
+		h.selectAnswers.push(
+			byPrefix("决策（"),
+			byPrefix("System One 端点"),
+			byPrefix("密钥："),
+			byPrefix("直接填写密钥"),
+			"返回分区列表",
+			undefined,
+		);
+		h.inputAnswers.push("https://classifier.example.com/v1", "sk-test-direct-key");
+		await h.run("classifier");
+
+		const classifier = h.readJson(h.globalPath).classifier as Record<string, unknown>;
+		assert.deepEqual(classifier.customEndpoint, {
+			baseUrl: "https://classifier.example.com/v1",
+			importFromPiClassifier: false,
+			apiKey: "sk-test-direct-key",
+		});
+		assert.equal(h.notifications.some((n) => n.includes("sk-test-direct-key")), false);
+	});
+
+	it("保存位置为项目时拒绝直接填写密钥", async () => {
+		writeProjectModels();
+		const h = createHarness(root);
+		await h.startSession();
+
+		const byPrefix = (prefix: string) => (options: string[]) => options.find((o) => o.startsWith(prefix));
+		h.selectAnswers.push(
+			byPrefix("决策（"),
+			byPrefix("System One 端点"),
+			byPrefix("密钥："),
+			byPrefix("直接填写密钥"),
+			"返回分区列表",
+			undefined,
+		);
+		h.inputAnswers.push("https://classifier.example.com/v1");
+		await h.run("classifier");
+
+		assert.match(h.notifications.at(-1) ?? "", /密钥只能保存在全局配置/);
+		const classifier = h.readJson(h.projectPath).classifier as Record<string, unknown>;
+		assert.equal((classifier.customEndpoint as Record<string, unknown>).apiKey, undefined);
+	});
+
+	it("TUI 直接填写密钥时输入内容掩码显示，保存后只显示掩码", async () => {
+		const h = createHarness(root);
+		await h.startSession();
+
+		const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 10));
+		const frames: string[] = [];
+		let stage = 0;
+		h.inputAnswers.push("https://classifier.example.com/v1");
+		(h.ctx as unknown as { mode: string }).mode = "tui";
+		(h.ctx.ui as unknown as { custom: unknown }).custom = async (
+			factory: (
+				tui: { requestRender: () => void },
+				theme: { fg: (_c: string, s: string) => string; bold: (s: string) => string },
+				kb: unknown,
+				done: (result: unknown) => void,
+			) => { render: (w: number) => string[]; handleInput: (d: string) => void },
+		) => {
+			stage++;
+			let resolveDone: (value: unknown) => void = () => {};
+			const result = new Promise<unknown>((resolve) => {
+				resolveDone = resolve;
+			});
+			let finished = false;
+			const comp = factory(
+				{ requestRender: () => {} },
+				{ fg: (_c: string, s: string) => s, bold: (s: string) => s },
+				{},
+				() => {
+					finished = true;
+					resolveDone(undefined);
+				},
+			);
+
+			if (stage === 1) {
+				// 决策页：填写端点地址后选中「密钥」行并回车
+				comp.handleInput("4");
+				comp.handleInput("\x1b[B");
+				comp.handleInput("\r");
+				await tick();
+				comp.handleInput("\x1b[B");
+				comp.handleInput("\x1b[B");
+				comp.handleInput("\x1b[B");
+				comp.handleInput("\r");
+				await tick();
+				frames.push(...comp.render(100));
+				if (!finished) comp.handleInput("\x1b");
+				return result;
+			}
+			if (stage === 2) {
+				// 密钥面板：回车选择「直接填写密钥」
+				comp.handleInput("\r");
+				return result;
+			}
+
+			// 掩码输入：逐字符输入，退格删除末位后重新输入，回车确认
+			for (const ch of "sk-test-1234") comp.handleInput(ch);
+			frames.push(...comp.render(100));
+			comp.handleInput("\x7f");
+			comp.handleInput("5");
+			frames.push(...comp.render(100));
+			comp.handleInput("\r");
+			return result;
+		};
+
+		await h.run("");
+
+		// 输入过程与保存后的行都只显示掩码，不出现明文
+		assert.equal(frames.some((l) => l.includes("sk-test")), false);
+		assert.equal(frames.some((l) => l.includes("••")), true);
+		assert.equal(frames.some((l) => l.includes("sk-…1235")), true);
+
+		const classifier = h.readJson(h.globalPath).classifier as Record<string, unknown>;
+		assert.equal((classifier.customEndpoint as Record<string, unknown>).apiKey, "sk-test-1235");
 	});
 
 	it("/fusion health manage 在重置冷却模型前后列表长度与固定管理项行号保持不变", async () => {

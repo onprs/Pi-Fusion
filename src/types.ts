@@ -64,6 +64,8 @@ export interface ClassifierCustomEndpointConfig {
 	providerId?: string;
 	baseUrl?: string;
 	api?: SupportedClassifierApi;
+	/** 直接保存的密钥（字面量）；仅允许写入全局配置 */
+	apiKey?: string;
 	apiKeyEnv?: string;
 	/** 是否只读复用本机 @bacnh85/pi-classifier 配置的端点信息 */
 	importFromPiClassifier?: boolean;

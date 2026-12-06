@@ -478,6 +478,11 @@ export function mergeAndValidateConfig(
 				if (trimmedEnv) endpoint.apiKeyEnv = trimmedEnv;
 				else delete endpoint.apiKeyEnv;
 			}
+			if (typeof ep.apiKey === "string") {
+				const trimmedKey = ep.apiKey.trim();
+				if (trimmedKey) endpoint.apiKey = trimmedKey;
+				else delete endpoint.apiKey;
+			}
 			if (typeof ep.importFromPiClassifier === "boolean") {
 				endpoint.importFromPiClassifier = ep.importFromPiClassifier;
 			}
@@ -655,15 +660,25 @@ export function loadFusionRouterConfig(options?: {
 	};
 }
 
+/** 判断配置中是否保存了明文密钥 */
+function hasLiteralApiKey(data: unknown): boolean {
+	if (!isPlainObject(data)) return false;
+	const classifier = data.classifier;
+	if (!isPlainObject(classifier)) return false;
+	const endpoint = classifier.customEndpoint;
+	return isPlainObject(endpoint) && typeof endpoint.apiKey === "string" && endpoint.apiKey.trim().length > 0;
+}
+
 /**
- * 原子写入 JSON 文件（先写临时文件再 rename，保证跨平台与崩溃安全）
+ * 原子写入 JSON 文件（先写临时文件再 rename，保证跨平台与崩溃安全）。
+ * 含明文密钥的文件以 0600 权限写入
  */
 function writeJsonFileAtomic(targetPath: string, data: unknown): void {
 	mkdirSync(dirname(targetPath), { recursive: true });
 	const tempPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
 	const serialized = `${JSON.stringify(data, null, 2)}\n`;
 	try {
-		writeFileSync(tempPath, serialized, "utf8");
+		writeFileSync(tempPath, serialized, hasLiteralApiKey(data) ? { encoding: "utf8", mode: 0o600 } : "utf8");
 		renameSync(tempPath, targetPath);
 	} catch (error) {
 		try {
@@ -801,6 +816,10 @@ export function saveConfigPatchToLayer(
 		agentDir?: string;
 	},
 ): string {
+	// 明文密钥只允许写入全局配置，避免随项目配置进入版本库
+	if (options?.scope === "project" && hasLiteralApiKey(patch)) {
+		throw new Error("密钥只能保存在全局配置，请先把保存位置切换到全局");
+	}
 	const targetPath = resolveScopePath(options);
 	const layer = readConfigLayer(targetPath);
 	const next = mergeRawLayer(layer, patch as Record<string, unknown>);

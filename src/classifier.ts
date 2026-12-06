@@ -134,6 +134,17 @@ export function resolveClassifierApiKeyReference(
 	return `$${resolveClassifierApiKeyEnv(custom, env).name}`;
 }
 
+/** 解析自定义端点用于直接请求的密钥值：已保存的密钥优先，其次为已设置的环境变量；都没有时返回 undefined */
+export function resolveClassifierApiKeyValue(
+	custom: ClassifierCustomEndpointConfig,
+	env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+	const literal = custom.apiKey?.trim();
+	if (literal) return literal;
+	const { name, isSet } = resolveClassifierApiKeyEnv(custom, env);
+	return isSet ? env[name] : undefined;
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -236,7 +247,7 @@ export function registerCustomClassifierEndpoint(
 	pi.registerProvider(providerId, {
 		name: "Fusion Classifier Endpoint",
 		baseUrl,
-		apiKey: resolveClassifierApiKeyReference(custom),
+		apiKey: custom.apiKey?.trim() || resolveClassifierApiKeyReference(custom),
 		authHeader: true,
 		// Pi 运行时仅在注册配置提供 classifiers 时才为自定义提供商启用 classify
 		classifiers: CUSTOM_CLASSIFIER_IMPLEMENTATIONS,

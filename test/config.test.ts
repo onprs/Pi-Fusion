@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -260,6 +260,51 @@ describe("config 配置系统", () => {
 			writeFileSync(globalPath, "{ invalid json", "utf8");
 			assert.throws(() => removeModelFromLayer("openai", "gpt-5", { scope: "global", agentDir }));
 			assert.equal(readFileSync(globalPath, "utf8"), "{ invalid json");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("明文密钥只允许写入全局配置，含密钥的文件以 0600 权限写入", () => {
+		const root = makeTempDir("pi-fusion-key-");
+		try {
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const globalPath = getGlobalConfigPath(agentDir);
+			const projectDir = join(root, "workspace");
+			mkdirSync(join(projectDir, ".pi"), { recursive: true });
+
+			// 项目层拒绝写入明文密钥，且不产生文件
+			assert.throws(
+				() =>
+					saveConfigPatchToLayer(
+						{ classifier: { customEndpoint: { baseUrl: "https://classifier.example.com/v1", apiKey: "sk-test-direct-key" } } },
+						{ scope: "project", cwd: projectDir },
+					),
+				/密钥只能保存在全局配置/,
+			);
+			assert.equal(existsSync(getProjectConfigPath(projectDir)), false);
+
+			// 全局层写入并设置 0600 权限
+			saveConfigPatchToLayer(
+				{ classifier: { customEndpoint: { baseUrl: "https://classifier.example.com/v1", apiKey: "sk-test-direct-key" } } },
+				{ scope: "global", agentDir },
+			);
+			if (process.platform !== "win32") {
+				assert.equal(statSync(globalPath).mode & 0o777, 0o600);
+			}
+
+			// 合并后保留密钥；空字符串清除
+			const warnings: string[] = [];
+			const merged = mergeAndValidateConfig(
+				createDefaultConfig(),
+				{ classifier: { customEndpoint: { baseUrl: "https://classifier.example.com/v1", apiKey: "sk-test-direct-key" } } },
+				warnings,
+			);
+			assert.equal(merged.config.classifier.customEndpoint?.apiKey, "sk-test-direct-key");
+			const cleared = mergeAndValidateConfig(merged.config, { classifier: { customEndpoint: { apiKey: "" } } }, warnings);
+			assert.equal(cleared.config.classifier.customEndpoint?.apiKey, undefined);
+			assert.equal(cleared.config.classifier.customEndpoint?.baseUrl, "https://classifier.example.com/v1");
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

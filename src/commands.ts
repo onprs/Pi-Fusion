@@ -1,5 +1,6 @@
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { DynamicBorder, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { buildCandidatePool, discoverCandidatesFromRegistry, inferFamilyProfile, isManualPool, isVirtualCatalogModel } from "./catalog.ts";
 import {
 	buildClassifierContext,
@@ -8,6 +9,7 @@ import {
 	probeClassifier,
 	readPiClassifierEndpointHints,
 	resolveClassifierApiKeyEnv,
+	resolveClassifierApiKeyValue,
 	resolveClassifierChain,
 	resolveCustomClassifierTarget,
 	runClassifierDecision,
@@ -526,8 +528,7 @@ async function editSystemOneModel(
 	const manualOption = "手动输入…";
 
 	if (target?.api === "typesafe-system-one") {
-		const keyEnv = resolveClassifierApiKeyEnv(config.classifier.customEndpoint ?? {});
-		const apiKey = keyEnv.isSet ? process.env[keyEnv.name] : undefined;
+		const apiKey = resolveClassifierApiKeyValue(config.classifier.customEndpoint ?? {});
 		const ids = await listSystemOneModels({ baseUrl: target.baseUrl, apiKey });
 		if (ids.length > 0) {
 			const picked = await selectMenuPanel(ctx, {
@@ -581,6 +582,143 @@ async function editSystemOneApi(
 	});
 	if (!picked || picked === current) return;
 	applySystemOnePatch(ctx, runtime, { customEndpoint: { api: picked as SupportedClassifierApi } }, scope);
+}
+
+/** 掩码显示密钥：只保留前缀与末 4 位 */
+function maskSecret(key: string): string {
+	const trimmed = key.trim();
+	if (trimmed.length <= 8) return "•".repeat(trimmed.length);
+	return `${trimmed.slice(0, 3)}…${trimmed.slice(-4)}`;
+}
+
+/** 掩码输入密钥（TUI 模式逐字符显示为圆点；其他交互模式回退到 ctx.ui.input） */
+async function promptSecret(ctx: ExtensionCommandContext, title: string): Promise<string | undefined> {
+	const canUseCustomTui = ctx.mode === "tui" && typeof ctx.ui.custom === "function";
+	if (!canUseCustomTui) return ctx.ui.input(title, "");
+
+	let value = "";
+	let resolveInput: (result: string | undefined) => void = () => {};
+	const input = new Promise<string | undefined>((resolve) => {
+		resolveInput = resolve;
+	});
+
+	await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
+		const finish = (result: string | undefined): void => {
+			resolveInput(result);
+			done();
+		};
+		const topBorder = new DynamicBorder((s) => theme.fg("accent", s));
+		const bottomBorder = new DynamicBorder((s) => theme.fg("accent", s));
+		return {
+			invalidate() {},
+			render(width: number): string[] {
+				const safeWidth = Math.max(24, width);
+				const dots = "•".repeat(Math.min(value.length, Math.max(1, safeWidth - 4)));
+				return [
+					...topBorder.render(safeWidth),
+					truncateToWidth(` ${theme.fg("accent", theme.bold(title))}`, safeWidth, "…"),
+					truncateToWidth(` ${theme.fg("text", dots)}`, safeWidth, "…"),
+					theme.fg("dim", "─".repeat(safeWidth)),
+					truncateToWidth(theme.fg("dim", " Enter 确认 · Esc 取消"), safeWidth, "…"),
+					...bottomBorder.render(safeWidth),
+				];
+			},
+			handleInput(data: string): void {
+				if (matchesKey(data, "escape")) {
+					finish(undefined);
+					return;
+				}
+				if (matchesKey(data, "enter")) {
+					finish(value);
+					return;
+				}
+				if (matchesKey(data, "backspace")) {
+					value = value.slice(0, -1);
+					tui.requestRender();
+					return;
+				}
+				// 去掉控制序列与不可打印字符，保留粘贴进来的可打印文本
+				const printable = data.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/[^\x20-\x7e]/g, "");
+				if (printable) {
+					value += printable;
+					tui.requestRender();
+				}
+			},
+		};
+	}, { blocked: { kind: "question", message: title } });
+
+	return input;
+}
+
+/** 交互式管理决策端点密钥：直接填写（仅全局配置）或改用环境变量 */
+async function manageSystemOneApiKey(
+	ctx: ExtensionCommandContext,
+	runtime: FusionCommandRuntime,
+	scope: SaveScope,
+): Promise<void> {
+	const config = runtime.getLoadedConfig().config;
+	const custom = config.classifier.customEndpoint ?? {};
+	const keyEnv = resolveClassifierApiKeyEnv(custom);
+	const literal = custom.apiKey?.trim();
+	const directChoice = "direct";
+	const envChoice = "env";
+	const clearChoice = "clear";
+
+	const picked = await selectMenuPanel(ctx, {
+		title: "决策端点密钥",
+		headerBadge: buildHeaderBadge(config, scope),
+		items: [
+			{
+				value: directChoice,
+				label: "直接填写密钥",
+				valueBadge: literal ? maskSecret(literal) : "未设置",
+				valueTone: literal ? "success" : "dim",
+				hint: "保存在全局配置，文件权限 0600",
+			},
+			{
+				value: envChoice,
+				label: "改用环境变量",
+				valueBadge: keyEnv.isSet ? `${keyEnv.name}（已设置）` : keyEnv.name,
+				valueTone: keyEnv.isSet ? "success" : "warning",
+				hint: "只保存变量名，不保存密钥本身",
+			},
+			...(literal
+				? [
+						{
+							value: clearChoice,
+							label: "清除已保存的密钥",
+							valueBadge: "清除",
+							valueTone: "warning" as DetailTone,
+							hint: "清除后回退到环境变量",
+						},
+					]
+				: []),
+		],
+	});
+	if (!picked) return;
+
+	if (picked === directChoice) {
+		if (scope !== "global") {
+			sendCommandOutput(ctx, "密钥只能保存在全局配置，请先把保存位置切换到全局。", "warning");
+			return;
+		}
+		const value = await promptSecret(ctx, "输入决策端点密钥");
+		if (value === undefined) return;
+		const apiKey = value.trim();
+		if (!apiKey) {
+			sendCommandOutput(ctx, "密钥不能为空。", "warning");
+			return;
+		}
+		applySystemOnePatch(ctx, runtime, { customEndpoint: { apiKey } }, scope);
+		return;
+	}
+
+	if (picked === clearChoice) {
+		applySystemOnePatch(ctx, runtime, { customEndpoint: { apiKey: "" } }, scope);
+		return;
+	}
+
+	await editSystemOneApiKeyEnv(ctx, runtime, scope);
 }
 
 /** 交互式修改决策端点的密钥环境变量名 */
@@ -1983,6 +2121,7 @@ async function openFusionHub(
 				&& config.classifier.provider !== "custom"
 				&& config.classifier.provider !== customTarget.providerId;
 			const keyEnv = resolveClassifierApiKeyEnv(config.classifier.customEndpoint ?? {});
+			const literalKey = config.classifier.customEndpoint?.apiKey?.trim();
 			const endpointLabel = customTarget?.api === "cloudflare-workers-ai-system-one" || customTarget?.api === "openai-decisions"
 				? "决策端点"
 				: "System One 端点";
@@ -2061,13 +2200,19 @@ async function openFusionHub(
 							},
 						},
 						{
-							id: "endpointKeyEnv",
-							label: "密钥变量",
-							value: keyEnv.name,
-							valueTone: keyEnv.isSet ? "success" : "warning",
-							hint: keyEnv.isSet ? "已设置" : "未设置，需配置环境变量",
+							id: "endpointKey",
+							label: "密钥",
+							value: literalKey ? maskSecret(literalKey) : keyEnv.name,
+							valueTone: literalKey || keyEnv.isSet || customInChain ? "success" : "warning",
+							hint: literalKey
+								? "已直接保存 · Enter 修改"
+								: keyEnv.isSet
+									? "环境变量已设置"
+									: customInChain
+										? "未设置环境变量，密钥由 Pi 的 /login 凭据提供"
+										: "未设置 · Enter 填写密钥或改用环境变量",
 							onActivate: async () => {
-								await editSystemOneApiKeyEnv(ctx, runtime, scopeRef.value);
+								await manageSystemOneApiKey(ctx, runtime, scopeRef.value);
 								await refreshClassifiers();
 							},
 						},
@@ -2083,9 +2228,9 @@ async function openFusionHub(
 										? "排在首选模型之后"
 										: customSkipped
 											? "已指定其他决策模型"
-											: keyEnv.isSet
+											: keyEnv.isSet || literalKey
 												? "端点未通过可用性检查"
-												: "密钥变量未设置"),
+												: "密钥未提供"),
 							hintTone: probeFor(customInChain?.key) ? (lastProbe?.ok ? "success" : "warning") : undefined,
 							onActivate: async () => {
 								await runProbe(customInChain);

@@ -52,12 +52,15 @@ pi -e ./src/index.ts --model router/fusion
 
 ### 自定义决策端点
 
-在 `/fusion` 的「决策」分区可直接填写 System One 端点地址、模型、协议与密钥环境变量，并查看端点是否生效；端点提供模型列表时可直接选择模型。
+在 `/fusion` 的「决策」分区可直接填写 System One 端点地址、模型、协议与密钥，并查看端点是否生效；端点提供模型列表时可直接选择模型。
 
-也可使用 `/fusion classifier endpoint <baseUrl> [api] [密钥环境变量]` 配置：
+密钥有三种提供方式：
 
-- `api` 可选 `typesafe-system-one`（默认）、`cloudflare-workers-ai-system-one`、`openai-decisions`
-- 未指定密钥环境变量时，依次使用已设置的 `CLASSIFIER_API_KEY`、`TYPESAFE_API_KEY`
+- 直接填写：保存在全局配置 `~/.pi/agent/fusion-router.json`，文件权限 0600；项目配置层不接受明文密钥。
+- 环境变量：只保存变量名；未指定时依次使用已设置的 `CLASSIFIER_API_KEY`、`TYPESAFE_API_KEY`。
+- Pi 的 `/login`：为 `Fusion Classifier Endpoint` 保存 API Key，由 Pi 存入凭据库。
+
+也可使用 `/fusion classifier endpoint <baseUrl> [api] [密钥环境变量]` 配置端点，`api` 可选 `typesafe-system-one`（默认）、`cloudflare-workers-ai-system-one`、`openai-decisions`。
 
 ### 运行模式
 
