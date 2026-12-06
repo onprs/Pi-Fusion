@@ -9,6 +9,9 @@ import type {
 	Message,
 	ModelsClassifierOptions,
 } from "@earendil-works/pi-ai";
+import { classify as classifyCloudflareSystemOne } from "@earendil-works/pi-ai/api/cloudflare-workers-ai-system-one";
+import { classify as classifyOpenAIDecisions } from "@earendil-works/pi-ai/api/openai-decisions";
+import { classify as classifyTypesafeSystemOne } from "@earendil-works/pi-ai/api/typesafe-system-one";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export interface ClassifierLookupRegistry {
@@ -112,16 +115,125 @@ export function resolveCustomClassifierTarget(
 	};
 }
 
+/** 解析自定义端点实际使用的密钥环境变量名及其是否已设置：优先使用配置的变量名，其次使用已设置的通用变量 */
+export function resolveClassifierApiKeyEnv(
+	custom: ClassifierCustomEndpointConfig,
+	env: NodeJS.ProcessEnv = process.env,
+): { name: string; isSet: boolean } {
+	const explicit = custom.apiKeyEnv?.trim().replace(/^\$/, "");
+	if (explicit) return { name: explicit, isSet: Boolean(env[explicit]?.trim()) };
+	const present = CLASSIFIER_API_KEY_ENV_FALLBACKS.find((name) => env[name]?.trim());
+	return present
+		? { name: present, isSet: true }
+		: { name: CLASSIFIER_API_KEY_ENV_FALLBACKS[0]!, isSet: false };
+}
+
 /** 解析自定义端点的密钥引用：优先使用配置的变量名，其次使用已设置的通用变量 */
 export function resolveClassifierApiKeyReference(
 	custom: ClassifierCustomEndpointConfig,
 	env: NodeJS.ProcessEnv = process.env,
 ): string {
-	const explicit = custom.apiKeyEnv?.trim().replace(/^\$/, "");
-	if (explicit) return `$${explicit}`;
-	const present = CLASSIFIER_API_KEY_ENV_FALLBACKS.find((name) => env[name]?.trim());
-	return `$${present ?? CLASSIFIER_API_KEY_ENV_FALLBACKS[0]}`;
+	return `$${resolveClassifierApiKeyEnv(custom, env).name}`;
 }
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 从 System One 端点读取可用模型 ID 列表（`GET {baseUrl}/systemone/models`，响应形如 `{ data: [{ id }] }`）。
+ * 端点不支持该路径、鉴权失败、超时或响应格式不符时返回空数组，调用方回退到手动输入。
+ */
+export async function listSystemOneModels(params: {
+	baseUrl: string;
+	apiKey?: string;
+	timeoutMs?: number;
+	fetchImpl?: typeof fetch;
+}): Promise<string[]> {
+	const base = params.baseUrl.trim().replace(/\/+$/, "");
+	if (!base) return [];
+
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? 4000);
+	try {
+		const response = await (params.fetchImpl ?? globalThis.fetch)(`${base}/systemone/models`, {
+			headers: params.apiKey ? { Authorization: `Bearer ${params.apiKey}` } : {},
+			signal: controller.signal,
+		});
+		if (!response.ok) return [];
+		const body: unknown = await response.json();
+		const data = isPlainRecord(body) ? body.data : undefined;
+		if (!Array.isArray(data)) return [];
+
+		const ids: string[] = [];
+		for (const item of data) {
+			const rawId = typeof item === "string" ? item : isPlainRecord(item) && typeof item.id === "string" ? item.id : undefined;
+			const id = rawId?.trim();
+			if (id && !ids.includes(id)) ids.push(id);
+		}
+		return ids;
+	} catch {
+		return [];
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** 决策模型连通性探测结果 */
+export interface ClassifierProbeResult {
+	ok: boolean;
+	latencyMs: number;
+	message?: string;
+}
+
+const PROBE_CONTEXT: ClassifierContext = {
+	state: { probe: "pi-fusion connectivity check" },
+	questions: {
+		probe: {
+			type: "bool",
+			instructions: "Is this request a connectivity check?",
+			criteria: { true: "Yes", false: "No" },
+		},
+	},
+};
+
+/** 向单个决策模型发送最小请求以验证连通性；永不向外抛异常 */
+export async function probeClassifier(params: {
+	modelRegistry: ClassifierRunnerRegistry;
+	classifier: DiscoveredClassifier;
+	timeoutMs: number;
+}): Promise<ClassifierProbeResult> {
+	const { modelRegistry, classifier, timeoutMs } = params;
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	const start = Date.now();
+	try {
+		const result = await modelRegistry.classify(classifier.model, PROBE_CONTEXT, { signal: controller.signal });
+		const latencyMs = Date.now() - start;
+		if (result.stopReason === "stop") return { ok: true, latencyMs };
+		const fallbackMessage = result.stopReason === "aborted" ? "请求超时" : "请求失败";
+		return { ok: false, latencyMs, message: result.errorMessage?.trim() || fallbackMessage };
+	} catch (error) {
+		return {
+			ok: false,
+			latencyMs: Date.now() - start,
+			message: error instanceof Error ? error.message : String(error),
+		};
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * 自定义端点各协议对应的分类器实现。
+ * Pi 运行时仅在提供商注册配置提供 classifiers 时才启用 classify（内置提供商自带实现，自定义提供商没有），
+ * 缺少时 classify 调用返回 “Provider … does not support classification”。
+ */
+const CUSTOM_CLASSIFIER_IMPLEMENTATIONS = {
+	"typesafe-system-one": { classify: classifyTypesafeSystemOne },
+	"cloudflare-workers-ai-system-one": { classify: classifyCloudflareSystemOne },
+	"openai-decisions": { classify: classifyOpenAIDecisions },
+} as const;
 
 /** 根据自定义端点配置注册专用的 Classifier Provider（仅在用户显式配置 customEndpoint 时调用） */
 export function registerCustomClassifierEndpoint(
@@ -139,6 +251,7 @@ export function registerCustomClassifierEndpoint(
 		baseUrl,
 		apiKey: resolveClassifierApiKeyReference(custom),
 		authHeader: true,
+		classifiers: CUSTOM_CLASSIFIER_IMPLEMENTATIONS,
 		models: [
 			{
 				type: "classifier",

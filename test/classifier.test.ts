@@ -4,10 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { Api, ClassifierApi, ClassifierContext, ClassifierModel, ClassifierResult, Model } from "@earendil-works/pi-ai";
+import type { ProviderConfig } from "@earendil-works/pi-coding-agent";
 import {
 	buildClassifierContext,
 	buildClassifierInputSummary,
+	listSystemOneModels,
+	probeClassifier,
 	readPiClassifierEndpointHints,
+	registerCustomClassifierEndpoint,
+	resolveClassifierApiKeyEnv,
 	resolveClassifierApiKeyReference,
 	resolveClassifierChain,
 	resolveCustomClassifierTarget,
@@ -323,5 +328,164 @@ describe("classifier 决策器封装", () => {
 			"$CLASSIFIER_API_KEY",
 		);
 		assert.equal(resolveClassifierApiKeyReference({}, {}), "$CLASSIFIER_API_KEY");
+	});
+
+	it("解析密钥环境变量名及其设置状态", () => {
+		assert.deepEqual(resolveClassifierApiKeyEnv({ apiKeyEnv: "$MY_KEY" }, { MY_KEY: "x" }), { name: "MY_KEY", isSet: true });
+		assert.deepEqual(resolveClassifierApiKeyEnv({ apiKeyEnv: "MY_KEY" }, {}), { name: "MY_KEY", isSet: false });
+		assert.deepEqual(resolveClassifierApiKeyEnv({}, { TYPESAFE_API_KEY: "x" }), { name: "TYPESAFE_API_KEY", isSet: true });
+		assert.deepEqual(resolveClassifierApiKeyEnv({}, {}), { name: "CLASSIFIER_API_KEY", isSet: false });
+	});
+
+	it("自定义端点注册提供各协议的分类器实现，Pi 运行时才能调用 classify", async () => {
+		const cfg = createDefaultConfig();
+		cfg.classifier.model = "subq-snap-latest";
+		cfg.classifier.customEndpoint = {
+			baseUrl: "https://classifier.example.com/v1",
+			api: "typesafe-system-one",
+			apiKeyEnv: "MY_KEY",
+		};
+
+		let registered: ProviderConfig | undefined;
+		const result = registerCustomClassifierEndpoint(
+			{
+				registerProvider: ((_providerId: string, config: ProviderConfig) => {
+					registered = config;
+				}) as never,
+			},
+			cfg,
+		);
+		assert.deepEqual(result, { providerId: "fusion-classifier", modelId: "subq-snap-latest" });
+		assert.ok(registered);
+
+		// Pi 运行时仅在注册配置提供 classifiers 时才为自定义提供商启用 classify
+		for (const api of ["typesafe-system-one", "cloudflare-workers-ai-system-one", "openai-decisions"]) {
+			assert.equal(typeof registered.classifiers?.[api]?.classify, "function");
+		}
+		const modelConfig = registered.models?.[0];
+		assert.equal(modelConfig?.type, "classifier");
+		assert.equal(modelConfig?.api, "typesafe-system-one");
+		// Pi 运行时按提供商配置补全 provider 与 baseUrl 后再调用实现
+		const model = {
+			...modelConfig,
+			provider: "fusion-classifier",
+			baseUrl: registered.baseUrl,
+		} as unknown as ClassifierModel<ClassifierApi>;
+
+		// 用真实 pi-ai 实现与桩 fetch 验证请求地址、鉴权头与响应解析
+		const requests: Array<{ url: string; auth?: string; body: Record<string, unknown> }> = [];
+		const answer = await registered.classifiers!["typesafe-system-one"]!.classify(
+			model,
+			{
+				state: { probe: "ping" },
+				questions: { probe: { type: "bool", instructions: "check", criteria: { true: "yes", false: "no" } } },
+			},
+			{
+				apiKey: "secret",
+				fetch: (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+					const headers = (init?.headers ?? {}) as Record<string, string>;
+					const authKey = Object.keys(headers).find((key) => key.toLowerCase() === "authorization");
+					requests.push({
+						url: String(input),
+						auth: authKey ? headers[authKey] : undefined,
+						body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+					});
+					return new Response(
+						JSON.stringify({ answers: { probe: { type: "noul", noul: 0.9 } }, usage: { input_tokens: 1, output_tokens: 0 } }),
+						{ status: 200, headers: { "content-type": "application/json" } },
+					);
+				}) as typeof fetch,
+			},
+		);
+		assert.equal(answer.errorMessage, undefined);
+		assert.equal(answer.stopReason, "stop");
+		assert.deepEqual(answer.answers.probe, { type: "bool", probability: 0.9 });
+		assert.equal(requests[0]?.url, "https://classifier.example.com/v1/systemone");
+		assert.equal(requests[0]?.auth, "Bearer secret");
+		assert.equal(requests[0]?.body.model, "subq-snap-latest");
+	});
+
+	it("从 System One 端点读取模型列表，异常时回退为空列表", async () => {
+		const requested: string[] = [];
+		const ids = await listSystemOneModels({
+			baseUrl: "https://classifier.example.com/v1/",
+			apiKey: "secret",
+			fetchImpl: (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+				requested.push(String(input));
+				assert.equal((init?.headers as Record<string, string>).Authorization, "Bearer secret");
+				return new Response(
+					JSON.stringify({ data: [{ id: "jev/jev-latest" }, { id: "jev/jev-1.14" }, { id: "jev/jev-1.14" }, { id: 1 }] }),
+					{ status: 200 },
+				);
+			}) as typeof fetch,
+		});
+		assert.deepEqual(ids, ["jev/jev-latest", "jev/jev-1.14"]);
+		assert.deepEqual(requested, ["https://classifier.example.com/v1/systemone/models"]);
+
+		// 404、网络异常、响应格式不符与空地址均返回空列表，调用方回退到手动输入
+		assert.deepEqual(
+			await listSystemOneModels({ baseUrl: "https://x.example/v1", fetchImpl: async () => new Response("", { status: 404 }) }),
+			[],
+		);
+		assert.deepEqual(
+			await listSystemOneModels({
+				baseUrl: "https://x.example/v1",
+				fetchImpl: async () => {
+					throw new Error("network");
+				},
+			}),
+			[],
+		);
+		assert.deepEqual(
+			await listSystemOneModels({
+				baseUrl: "https://x.example/v1",
+				fetchImpl: async () => new Response(JSON.stringify({ models: [] }), { status: 200 }),
+			}),
+			[],
+		);
+		assert.deepEqual(await listSystemOneModels({ baseUrl: "  " }), []);
+	});
+
+	it("决策模型连通性探测返回可用状态或失败原因且不抛异常", async () => {
+		const model = makeClassifier("typesafe", "jev-latest");
+		const classifier = { key: "typesafe/jev-latest", model, source: "builtin" as const };
+		const baseResult = { api: model.api, provider: model.provider, model: model.id, answers: {}, timestamp: Date.now() };
+
+		const ok = await probeClassifier({
+			modelRegistry: { classify: async () => ({ ...baseResult, stopReason: "stop" }) },
+			classifier,
+			timeoutMs: 100,
+		});
+		assert.equal(ok.ok, true);
+
+		const failed = await probeClassifier({
+			modelRegistry: {
+				classify: async () => ({ ...baseResult, stopReason: "error", errorMessage: "401 unauthorized" }),
+			},
+			classifier,
+			timeoutMs: 100,
+		});
+		assert.equal(failed.ok, false);
+		assert.equal(failed.message, "401 unauthorized");
+
+		const aborted = await probeClassifier({
+			modelRegistry: { classify: async () => ({ ...baseResult, stopReason: "aborted" }) },
+			classifier,
+			timeoutMs: 100,
+		});
+		assert.equal(aborted.ok, false);
+		assert.equal(aborted.message, "请求超时");
+
+		const thrown = await probeClassifier({
+			modelRegistry: {
+				classify: async () => {
+					throw new Error("boom");
+				},
+			},
+			classifier,
+			timeoutMs: 100,
+		});
+		assert.equal(thrown.ok, false);
+		assert.equal(thrown.message, "boom");
 	});
 });

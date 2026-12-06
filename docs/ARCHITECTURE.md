@@ -23,8 +23,9 @@ Pi-Fusion 通过 `pi.registerVirtualModel` 注册虚拟模型（默认 `router/f
 | `src/classifier.ts` | 分类器链解析、自定义端点注册、紧凑摘要构造、响应校验、超时与备用链 |
 | `src/policy.ts` | 轮次步数与连续工具错误统计、Thinking 签名保护、周期复查、切换收益门控 |
 | `src/router.ts` | `direct` / `retry` / `continuation` / `user` 四分支路由状态机 |
-| `src/ui.ts` | 状态栏、切换通知、`openTabbedSplitWorkspace` 单栏全宽固定高度横向分区工作台（固定列宽三列对齐、锚定视口滚动、窄屏固定单行说明）、`selectMenuPanel` 与 3 分区设置面板 |
-| `src/commands.ts` | `/fusion`（`/router`）4 分区固定高度单栏控制中心、全部子命令及模型/分类器/健康/干跑测试固定列表交互视图 |
+| `src/labels.ts` | 界面展示文案：开关、运行模式、思考强度模式、成本档位、路由触发类型、端点协议、保存范围与路径缩写 |
+| `src/ui.ts` | 状态栏、切换通知、`openTabbedSplitWorkspace` 单栏全宽固定高度横向分区工作台（固定列宽三列对齐、锚定视口滚动、窄屏固定单行说明）与 `selectMenuPanel` 单分区选择面板 |
+| `src/commands.ts` | `/fusion`（`/router`）5 分区控制中心（概览 / 策略 / 模型 / 决策 / 健康）、System One 端点配置、模型编辑面板、全部子命令与自动补全 |
 | `src/index.ts` | 扩展入口：加载配置、注册虚拟模型与自定义分类器端点、绑定事件与命令 |
 
 ## 配置系统
@@ -123,7 +124,9 @@ Pi 仅在可重试的上游错误（`isRetryableAssistantError`）或上下文�
 
 ### 自定义端点
 
-`resolveCustomClassifierTarget` 解析 `customEndpoint`（`importFromPiClassifier` 时只读读取全局 `settings.json` 的 `classifier.baseUrl` / `classifier.model`），`registerCustomClassifierEndpoint` 以 `pi.registerProvider` 注册 `type: "classifier"` 模型。密钥引用顺序：`apiKeyEnv` > 已设置的 `CLASSIFIER_API_KEY` > 已设置的 `TYPESAFE_API_KEY` > `$CLASSIFIER_API_KEY`。端点被清除或更换 `providerId` 时，`index.ts` 调用 `pi.unregisterProvider` 注销旧注册。
+`resolveCustomClassifierTarget` 解析 `customEndpoint`（`importFromPiClassifier` 时只读读取全局 `settings.json` 的 `classifier.baseUrl` / `classifier.model`），`registerCustomClassifierEndpoint` 以 `pi.registerProvider` 注册 `type: "classifier"` 模型，并在注册配置中提供各协议的 `classifiers` 实现（来自 `@earendil-works/pi-ai/api/*` 的 `classify`）。Pi 运行时只为内置提供商或注册配置带 `classifiers` 的提供商启用 `classify`，缺少时调用返回 `Provider … does not support classification`。密钥引用顺序：`apiKeyEnv` > 已设置的 `CLASSIFIER_API_KEY` > 已设置的 `TYPESAFE_API_KEY` > `$CLASSIFIER_API_KEY`，由 `resolveClassifierApiKeyEnv` 统一解析并给出是否已设置。端点被清除或更换 `providerId` 时，`index.ts` 调用 `pi.unregisterProvider` 注销旧注册。
+
+控制中心「决策」分区的端点字段直接写入 `classifier.customEndpoint` 与 `classifier.model`，并把 `classifier.provider` 置为 `auto`，使自定义端点在链中优先。端点协议为 `typesafe-system-one` 时，`listSystemOneModels` 请求 `GET {baseUrl}/systemone/models` 读取 `{ data: [{ id }] }` 形式的模型列表；请求失败、响应格式不符或协议不是 System One 时回退到手动输入。`probeClassifier` 向单个决策模型发送最小 `bool` 问题验证连通性，永不抛异常。端点配置变更后先调用 `ctx.modelRegistry.refresh({ allowNetwork: false })` 再解析分类器链，避免读到旧的可用状态。
 
 ### 提问结构
 
@@ -136,7 +139,7 @@ Pi 仅在可重试的上游错误（`isRetryableAssistantError`）或上下文�
 ## 扩展开发说明
 
 - 新增配置字段：在 `types.ts` 声明类型与补丁类型，在 `constants.ts` 提供默认值，在 `mergeAndValidateConfig` 增加校验；候选模型画像字段还需加入 `PROFILE_OVERRIDE_FIELDS`。
-- 新增命令或界面：在 `commands.ts` 中通过 `applyConfigPatch` 写入，只传递变更字段，同步放入 `/fusion` 控制中心（`openFusionHub`）并补充自动补全项。
+- 新增命令或界面：在 `commands.ts` 中通过 `applyConfigPatch` 写入，只传递变更字段，同步放入 `/fusion` 控制中心（`openFusionHub`）并补充自动补全项。面板内保存省略 `describe` 参数（静默保存，由界面就地反馈），命令行子命令保留保存提示。
 - 自定义 TUI 组件：仅在 `ctx.mode === "tui"` 时调用 `ctx.ui.custom()`，其余交互模式回退至 `ctx.ui.select()`；组件内部一律使用 `custom` 回调注入的 `theme` 参数，避免依赖模块级全局主题实例。
 - 修改路由分支：保持“状态未变化时返回原引用”的约束，并在 `test/router.test.ts` 覆盖对应分支。
 - 所有文件读写测试必须使用 `os.tmpdir()` 下的临时目录，并通过 `PI_CODING_AGENT_DIR` 隔离全局配置。

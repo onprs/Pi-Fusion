@@ -279,7 +279,7 @@ describe("index 扩展集成与命令冒烟测试", () => {
 
 		const routerCmd = h.commands.get("router")!;
 		await routerCmd.handler("explain", h.ctx);
-		assert.equal(h.notifications.some((n) => n.includes("最近一次路由决策详情")), true);
+		assert.equal(h.notifications.some((n) => n.includes("最近一次路由决策")), true);
 
 		await routerCmd.handler("classifier list", h.ctx);
 		assert.equal(h.notifications.some((n) => n.includes("可用分类器链")), true);
@@ -390,19 +390,25 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		assert.equal(existsSync(h.projectPath), false);
 	});
 
-	it("交互式模型管理菜单可切换保存位置并修改模型", async () => {
+	it("交互式模型页可切换保存位置并连续修改同一模型", async () => {
 		writeProjectModels();
 		const h = createHarness(root);
 		await h.startSession();
 
-		const pickModel = (options: string[]) => options.find((o) => o.startsWith("openai/gpt-4o-mini"));
+		const byPrefix = (prefix: string) => (options: string[]) => options.find((o) => o.startsWith(prefix));
 		h.selectAnswers.push(
-			(options) => options.find((o) => o.startsWith("保存位置")),
-			pickModel,
-			(options) => options.find((o) => o.startsWith("成本档位")),
-			"premium",
-			pickModel,
-			(options) => options.find((o) => o.startsWith("优先级")),
+			// 概览页：保存位置切到全局
+			byPrefix("概览（"),
+			byPrefix("保存位置"),
+			"返回分区列表",
+			// 模型页：进入模型编辑，连续修改成本档位与优先级后退出
+			byPrefix("模型（"),
+			byPrefix("gpt-4o-mini"),
+			byPrefix("成本档位"),
+			"旗舰",
+			byPrefix("优先级"),
+			undefined,
+			"返回分区列表",
 			undefined,
 		);
 		h.inputAnswers.push("70");
@@ -422,7 +428,8 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		const h = createHarness(root);
 		await h.startSession();
 
-		h.selectAnswers.push("typesafe/jev-latest");
+		const byPrefix = (prefix: string) => (options: string[]) => options.find((o) => o.startsWith(prefix));
+		h.selectAnswers.push(byPrefix("决策（"), byPrefix("决策模型"), "typesafe/jev-latest", "返回分区列表", undefined);
 		await h.run("classifier");
 		const classifier = h.readJson(h.globalPath).classifier as Record<string, unknown>;
 		assert.equal(classifier.provider, "typesafe");
@@ -447,7 +454,7 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		assert.equal(h.unregisteredProviders.includes("fusion-classifier"), true);
 	});
 
-	it("/fusion 进入分区控制中心后可查看并配置所有子功能", async () => {
+	it("/fusion 进入控制中心后可查看并配置所有子功能", async () => {
 		writeProjectModels();
 		const h = createHarness(root, { withBranchState: true });
 		await h.startSession();
@@ -468,64 +475,85 @@ describe("index 扩展集成与命令冒烟测试", () => {
 			);
 		}
 
-		const byPrefix = (prefix: string) => (options: string[]) => options.find((o) => o.startsWith(prefix));
+		// System One 端点的模型列表请求使用桩函数，避免访问真实网络
+		const originalFetch = globalThis.fetch;
+		const requestedUrls: string[] = [];
+		globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+			requestedUrls.push(String(input));
+			return new Response(JSON.stringify({ data: [{ id: "jev/jev-latest" }, { id: "jev/jev-1.14" }] }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}) as typeof fetch;
 
-		h.selectAnswers.push(
-			// 1. 分区「概览与诊断」：切换运行模式 -> 查看最近决策详情并发起干跑测试 -> 重新加载配置 -> 返回分区列表
-			byPrefix("概览与诊断"),
-			byPrefix("运行模式"),
-			byPrefix("最近一次决策详情"),
-			"执行干跑路由测试",
-			byPrefix("重新加载配置文件"),
-			"返回分区列表",
-			// 2. 分区「路由策略」：关闭粘性保持 -> 连续报错阈值从 2 循环一次到 3 -> 修改切换收益置信度 -> 编辑偏好 -> 编辑回退链 -> 返回
-			byPrefix("路由策略"),
-			byPrefix("工具循环粘性保持"),
-			byPrefix("连续工具报错阈值"),
-			byPrefix("切换收益最低置信度"),
-			byPrefix("编辑路由偏好说明"),
-			byPrefix("编辑备用模型回退链"),
-			"返回分区列表",
-			// 3. 分区「模型与分类器」：配置自定义决策端点 -> 修改超时时间 -> 修改最低置信度 -> 返回
-			byPrefix("模型与分类器"),
-			byPrefix("配置自定义决策端点"),
-			"openai-decisions",
-			byPrefix("分类器超时与最低置信度"),
-			byPrefix("修改超时时间"),
-			byPrefix("分类器超时与最低置信度"),
-			byPrefix("修改最低置信度"),
-			"返回分区列表",
-			// 4. 分区「健康与测试」：单独重置冷却模型 -> 修改基础冷却时长 -> 返回 -> 退出控制中心
-			byPrefix("健康与测试"),
-			byPrefix("重置模型健康冷却"),
-			byPrefix("重置模型健康状态：openai/gpt-4o-mini"),
-			byPrefix("修改冷却时长范围"),
-			byPrefix("修改基础冷却时长"),
-			"返回分区列表",
-			undefined,
-		);
+		try {
+			const byPrefix = (prefix: string) => (options: string[]) => options.find((o) => o.startsWith(prefix));
 
-		h.inputAnswers.push(
-			"编写并发限流器", // 干跑测试输入
-			"0.65", // 切换收益最低置信度
-			"架构任务优先使用高推理模型", // 路由偏好说明（editor）
-			"anthropic/claude-opus-4-5, openai/gpt-4o-mini", // 备用模型回退链
-			"https://classifier.example.com/v1/", // 自定义端点地址
-			"CUSTOM_DECISION_KEY", // 密钥环境变量
-			"4000", // 分类器超时时间
-			"0.5", // 分类器最低置信度
-			"120", // 基础冷却时长
-		);
+			h.selectAnswers.push(
+				// 1. 概览：切换运行模式 -> 查看最近决策 -> 干跑测试 -> 重载配置 -> 返回分区列表
+				byPrefix("概览（"),
+				byPrefix("运行模式"),
+				byPrefix("最近决策"),
+				"返回",
+				byPrefix("干跑测试"),
+				byPrefix("重载配置"),
+				"返回分区列表",
+				// 2. 策略：关闭工具循环保持 -> 报错阈值从 2 循环一次到 3 -> 修改切换置信度 -> 编辑路由偏好 -> 返回
+				byPrefix("策略（"),
+				byPrefix("工具循环保持"),
+				byPrefix("报错重选阈值"),
+				byPrefix("切换置信度"),
+				byPrefix("路由偏好"),
+				"返回分区列表",
+				// 3. 模型：编辑备用回退链 -> 返回
+				byPrefix("模型（"),
+				byPrefix("备用回退链"),
+				"返回分区列表",
+				// 4. 决策：配置 System One 端点 -> 从端点模型列表中选择 -> 切换协议 -> 密钥变量 -> 超时 -> 最低置信度 -> 返回
+				byPrefix("决策（"),
+				byPrefix("System One 端点"),
+				byPrefix("模型："),
+				"jev/jev-1.14",
+				byPrefix("协议"),
+				"OpenAI Decisions",
+				byPrefix("密钥变量"),
+				byPrefix("超时"),
+				byPrefix("最低置信度"),
+				"返回分区列表",
+				// 5. 健康：单独重置冷却模型 -> 修改基础冷却时长 -> 返回 -> 退出控制中心
+				byPrefix("健康（"),
+				byPrefix("重置冷却"),
+				"openai/gpt-4o-mini",
+				byPrefix("冷却时长"),
+				byPrefix("基础"),
+				"返回分区列表",
+				undefined,
+			);
 
-		await h.run("");
+			h.inputAnswers.push(
+				"编写并发限流器", // 干跑测试输入
+				"0.65", // 切换置信度
+				"架构任务优先使用高推理模型", // 路由偏好（editor）
+				"anthropic/claude-opus-4-5, openai/gpt-4o-mini", // 备用回退链
+				"https://classifier.example.com/v1/", // System One 端点地址
+				"CUSTOM_DECISION_KEY", // 密钥环境变量
+				"4000", // 超时
+				"0.5", // 最低置信度
+				"120", // 基础冷却时长
+			);
 
-		// 验证各分区展示的完整状态与诊断信息
-		assert.equal(h.selectTitles.some((t) => t.includes("Pi-Fusion 路由控制中心")), true);
-		assert.equal(h.selectTitles.some((t) => t.includes("冷却中: openai/gpt-4o-mini")), true);
-		assert.equal(h.selectTitles.some((t) => t.includes("最近一次路由决策详情") && t.includes("restored")), true);
+			await h.run("");
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+
+		// 验证各分区展示的状态与诊断信息
+		assert.equal(h.selectTitles.some((t) => t.includes("Pi-Fusion")), true);
+		assert.equal(h.selectTitles.some((t) => t.includes("最近决策") && t.includes("restored")), true);
 		assert.equal(h.notifications.some((n) => n.includes("编写并发限流器") && n.includes("推荐模型: anthropic/claude-opus-4-5")), true);
 		assert.equal(h.notifications.some((n) => n.includes("已重置模型健康状态: openai/gpt-4o-mini")), true);
 		assert.equal(h.notifications.some((n) => n.includes("已重新加载 Pi-Fusion 配置")), true);
+		assert.deepEqual(requestedUrls, ["https://classifier.example.com/v1/systemone/models"]);
 
 		// 验证所有配置均已准确保存至项目配置层
 		const saved = h.readJson(h.projectPath);
@@ -539,6 +567,8 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		assert.equal(redecision.minSwitchBenefitConfidence, 0.65);
 
 		const classifier = saved.classifier as Record<string, unknown>;
+		assert.equal(classifier.provider, "auto");
+		assert.equal(classifier.model, "jev/jev-1.14");
 		assert.equal(classifier.timeoutMs, 4000);
 		assert.equal(classifier.minConfidence, 0.5);
 		assert.deepEqual(classifier.customEndpoint, {
@@ -553,7 +583,7 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		assert.equal(health.cooldownSeconds, 120);
 	});
 
-	it("TUI 模式下单栏固定高度工作台无右侧冗余板块、切页与改值列对齐和高度均恒定", async () => {
+	it("TUI 模式下控制中心切页、改值时列对齐与面板高度均恒定", async () => {
 		writeProjectModels();
 		const h = createHarness(root, { withBranchState: true });
 		await h.startSession();
@@ -581,24 +611,22 @@ describe("index 扩展集成与命令冒烟测试", () => {
 				},
 			);
 
-			// 分区 1 首项
+			// 概览页首项
 			snapshots.push({ wide: comp.render(100), narrow: comp.render(60) });
-			// 移至「运行模式」并用空格从 auto 切换至 observe，验证固定槽位不引起后续说明列偏移
+			// 移至「运行模式」并用空格从自动切换至观察，验证固定槽位不引起说明列偏移
 			comp.handleInput("\x1b[B");
 			comp.handleInput(" ");
 			snapshots.push({ wide: comp.render(100), narrow: comp.render(60) });
-			// 切回 auto，再移至「最近一次决策详情」
+			// 切回自动，再移至「最近决策」
 			comp.handleInput(" ");
 			comp.handleInput("\x1b[B");
 			snapshots.push({ wide: comp.render(100), narrow: comp.render(60) });
-			// 切换至分区 2「路由策略」、分区 3「模型与分类器」、分区 4「健康与测试」
-			comp.handleInput("\x1b[C");
-			snapshots.push({ wide: comp.render(100), narrow: comp.render(60) });
-			comp.handleInput("\x1b[C");
-			snapshots.push({ wide: comp.render(100), narrow: comp.render(60) });
-			comp.handleInput("\x1b[C");
-			snapshots.push({ wide: comp.render(100), narrow: comp.render(60) });
-			// 按数字键 1 切回分区 1，上移两次回到首项「路由器总开关」，按空格停用后按 Esc 关闭
+			// 依次切换至策略、模型、决策、健康
+			for (let i = 0; i < 4; i++) {
+				comp.handleInput("\x1b[C");
+				snapshots.push({ wide: comp.render(100), narrow: comp.render(60) });
+			}
+			// 按数字键 1 切回概览，上移两次回到首项「路由开关」，按空格停用后按 Esc 关闭
 			comp.handleInput("1");
 			comp.handleInput("\x1b[A");
 			comp.handleInput("\x1b[A");
@@ -614,31 +642,46 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		const secondWide = snapshots[1]!.wide;
 		const explainWide = snapshots[2]!.wide;
 		const policyWide = snapshots[3]!.wide;
+		const modelsWide = snapshots[4]!.wide;
+		const decisionWide = snapshots[5]!.wide;
+		const healthWide = snapshots[6]!.wide;
 		const firstNarrow = snapshots[0]!.narrow;
 
 		// 切页、移动光标、切换开关后，宽屏与窄屏的总行数均严格恒定
 		assert.equal(new Set(snapshots.map((s) => s.wide.length)).size, 1);
 		assert.equal(new Set(snapshots.map((s) => s.narrow.length)).size, 1);
-		assert.equal(firstWide.length, 18);
+		assert.equal(firstWide.length, 16);
 
-		// 宽屏无右侧概览板块与分栏竖线，直接在列表行展示名称、状态与精简说明，每行不超宽
-		assert.equal(firstWide.some((l) => l.includes("概览与诊断") && l.includes("路由策略") && l.includes("模型与分类器")), true);
-		assert.equal(firstWide.some((l) => l.includes("路由状态概览")), false);
+		// 标签栏固定一行展示 5 个分区，每行不超宽
+		assert.equal(
+			firstWide.some(
+				(l) => l.includes("1 概览") && l.includes("2 策略") && l.includes("3 模型") && l.includes("4 决策") && l.includes("5 健康"),
+			),
+			true,
+		);
 		const modeRowAuto = firstWide.find((l) => l.includes("运行模式"))!;
 		const modeRowObserve = secondWide.find((l) => l.includes("运行模式"))!;
-		assert.equal(modeRowAuto.includes("│"), false);
-		assert.equal(modeRowAuto.indexOf("auto 按决策"), modeRowObserve.indexOf("auto 按决策"));
+		assert.equal(modeRowAuto.indexOf("自动"), modeRowObserve.indexOf("观察"));
 		assert.equal(firstWide.every((l) => visibleWidth(l) <= 100), true);
 
-		// 行内直接展示最近一次决策摘要（含 restored）与思考模式选项（含 passthrough）
-		assert.equal(explainWide.some((l) => l.includes("最近一次决策详情") && l.includes("restored")), true);
-		assert.equal(policyWide.some((l) => l.includes("思考强度模式") && l.includes("passthrough")), true);
+		// 状态值使用中文短词，行内说明精简
+		assert.equal(firstWide.some((l) => l.includes("路由开关") && l.includes("开启")), true);
+		assert.equal(modeRowAuto.includes("按决策切换模型与思考强度"), true);
+
+		// 行内直接展示最近决策说明（含 restored）与思考强度可选项（含透传）
+		assert.equal(explainWide.some((l) => l.includes("最近决策") && l.includes("restored")), true);
+		assert.equal(policyWide.some((l) => l.includes("思考强度") && l.includes("透传")), true);
+
+		// 模型页直接列出候选模型，决策页提供 System One 端点入口，健康页提供重置入口
+		assert.equal(modelsWide.some((l) => l.includes("claude-opus-4-5") && l.includes("anthropic · P95 · 旗舰")), true);
+		assert.equal(decisionWide.some((l) => l.includes("System One 端点") && l.includes("未配置")), true);
+		assert.equal(healthWide.some((l) => l.includes("重置冷却") && l.includes("全部健康")), true);
 
 		// 窄屏每行不超过 60 列，并在底部固定 1 行展示当前选中项说明
 		assert.equal(firstNarrow.every((l) => visibleWidth(l) <= 60), true);
 		assert.equal(snapshots[2]!.narrow.some((l) => l.includes("restored")), true);
 
-		// 空格切换总开关已保存生效
+		// 空格切换路由开关已保存生效
 		assert.equal(h.readJson(h.projectPath).enabled, false);
 		assert.equal(h.statusUpdates.at(-1), "Fusion: 已停用");
 	});
@@ -685,13 +728,159 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		// 所有帧总行数严格一致
 		assert.equal(frames[0]!.length, frames[1]!.length);
 		assert.equal(frames[1]!.length, frames[2]!.length);
-		// 第 1 帧与第 2 帧的第 1 个列表行都是「保存位置」（视口未跳动）
-		const firstListRowIndex = frames[0]!.findIndex((l) => l.includes("保存位置"));
+		// 第 1 帧与第 2 帧的第 1 个列表行都是「默认回退模型」（视口未跳动）
+		const firstListRowIndex = frames[0]!.findIndex((l) => l.includes("默认回退模型"));
 		assert.ok(firstListRowIndex >= 0);
-		assert.equal(frames[1]![firstListRowIndex]!.includes("保存位置"), true);
-		// 第 3 帧滚动推进后，「保存位置」滚出顶部，底栏显示 11/14 ↕（12 个自动发现模型 + 2 个顶部操作）
-		assert.equal(frames[2]![firstListRowIndex]!.includes("保存位置"), false);
-		assert.equal(frames[2]!.some((l) => l.includes("11/14 ↕")), true);
+		assert.equal(frames[1]![firstListRowIndex]!.includes("默认回退模型"), true);
+		// 第 3 帧滚动推进后，「默认回退模型」滚出顶部，底栏显示 11/15 ↕（12 个自动发现模型 + 3 个操作）
+		assert.equal(frames[2]![firstListRowIndex]!.includes("默认回退模型"), false);
+		assert.equal(frames[2]!.some((l) => l.includes("11/15 ↕")), true);
+	});
+
+	it("子命令直接打开控制中心对应分区", async () => {
+		const h = createHarness(root);
+		await h.startSession();
+
+		(h.ctx as unknown as { mode: string }).mode = "tui";
+		const capture = async (args: string): Promise<string[]> => {
+			let frame: string[] = [];
+			(h.ctx.ui as unknown as { custom: unknown }).custom = async (
+				factory: (
+					tui: { requestRender: () => void },
+					theme: { fg: (_c: string, s: string) => string; bold: (s: string) => string },
+					kb: unknown,
+					done: (result: unknown) => void,
+				) => { render: (w: number) => string[]; handleInput: (d: string) => void },
+			) => {
+				const comp = factory(
+					{ requestRender: () => {} },
+					{ fg: (_c: string, s: string) => s, bold: (s: string) => s },
+					{},
+					() => {},
+				);
+				frame = comp.render(100);
+				comp.handleInput("\x1b");
+				return undefined;
+			};
+			await h.run(args);
+			return frame;
+		};
+
+		assert.equal((await capture("config")).some((l) => l.includes("▸ 2 策略")), true);
+		assert.equal((await capture("models")).some((l) => l.includes("▸ 3 模型")), true);
+		assert.equal((await capture("classifier")).some((l) => l.includes("▸ 4 决策")), true);
+		assert.equal((await capture("health manage")).some((l) => l.includes("▸ 5 健康")), true);
+	});
+
+	it("TUI 决策页可直接配置 System One 端点、模型与密钥变量", async () => {
+		const h = createHarness(root);
+		await h.startSession();
+
+		// 隔离密钥环境变量并桩掉端点模型列表请求，保证断言稳定且不访问真实网络
+		const savedEnv = {
+			classifier: process.env.CLASSIFIER_API_KEY,
+			typesafe: process.env.TYPESAFE_API_KEY,
+		};
+		delete process.env.CLASSIFIER_API_KEY;
+		delete process.env.TYPESAFE_API_KEY;
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = (async () =>
+			new Response(JSON.stringify({ data: [{ id: "jev/jev-latest" }] }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			})) as typeof fetch;
+
+		const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 10));
+		let initial: string[] = [];
+		let configured: string[] = [];
+		let final: string[] = [];
+		let stage = 0;
+
+		try {
+			h.inputAnswers.push("https://classifier.example.com/v1", "MY_DECISION_KEY");
+			(h.ctx as unknown as { mode: string }).mode = "tui";
+			(h.ctx.ui as unknown as { custom: unknown }).custom = async (
+				factory: (
+					tui: { requestRender: () => void },
+					theme: { fg: (_c: string, s: string) => string; bold: (s: string) => string },
+					kb: unknown,
+					done: (result: unknown) => void,
+				) => { render: (w: number) => string[]; handleInput: (d: string) => void },
+			) => {
+				stage++;
+				let resolveDone: (value: unknown) => void = () => {};
+				const result = new Promise<unknown>((resolve) => {
+					resolveDone = resolve;
+				});
+				let finished = false;
+				const comp = factory(
+					{ requestRender: () => {} },
+					{ fg: (_c: string, s: string) => s, bold: (s: string) => s },
+					{},
+					() => {
+						finished = true;
+						resolveDone(undefined);
+					},
+				);
+
+				if (stage > 1) {
+					// 端点模型列表面板：回车选择第一个模型
+					comp.handleInput("\r");
+					return result;
+				}
+
+				// 切到决策页
+				comp.handleInput("4");
+				initial = comp.render(100);
+				// 选中「System One 端点」并回车填写地址
+				comp.handleInput("\x1b[B");
+				comp.handleInput("\r");
+				await tick();
+				configured = comp.render(100);
+				// 选中「模型」并回车，从端点模型列表中选择
+				comp.handleInput("\x1b[B");
+				comp.handleInput("\r");
+				await tick();
+				// 选中「密钥变量」并回车填写变量名
+				comp.handleInput("\x1b[B");
+				comp.handleInput("\x1b[B");
+				comp.handleInput("\r");
+				await tick();
+				final = comp.render(100);
+				if (!finished) comp.handleInput("\x1b");
+				return result;
+			};
+
+			await h.run("");
+		} finally {
+			globalThis.fetch = originalFetch;
+			if (savedEnv.classifier === undefined) delete process.env.CLASSIFIER_API_KEY;
+			else process.env.CLASSIFIER_API_KEY = savedEnv.classifier;
+			if (savedEnv.typesafe === undefined) delete process.env.TYPESAFE_API_KEY;
+			else process.env.TYPESAFE_API_KEY = savedEnv.typesafe;
+		}
+
+		// 未配置时只展示入口行；配置后端点、模型、协议、密钥变量与状态直接显示在同一页
+		assert.equal(initial.some((l) => l.includes("System One 端点") && l.includes("未配置")), true);
+		assert.equal(initial.some((l) => /^\s*(?:▸\s*)?端点地址/.test(l)), false);
+		assert.equal(configured.some((l) => l.includes("端点地址") && l.includes("classifier.example.com")), true);
+		assert.equal(configured.some((l) => l.includes("https://classifier.example.com/v1")), true);
+		assert.equal(configured.some((l) => l.includes("协议") && l.includes("System One")), true);
+		assert.equal(
+			configured.some((l) => l.includes("密钥变量") && l.includes("CLASSIFIER_API_KEY") && l.includes("未设置")),
+			true,
+		);
+		assert.equal(final.some((l) => l.includes("jev/jev-latest")), true);
+		assert.equal(final.some((l) => l.includes("MY_DECISION_KEY")), true);
+
+		const classifier = h.readJson(h.globalPath).classifier as Record<string, unknown>;
+		assert.equal(classifier.provider, "auto");
+		assert.equal(classifier.model, "jev/jev-latest");
+		assert.deepEqual(classifier.customEndpoint, {
+			baseUrl: "https://classifier.example.com/v1",
+			importFromPiClassifier: false,
+			apiKeyEnv: "MY_DECISION_KEY",
+		});
 	});
 
 	it("/fusion health manage 在重置冷却模型前后列表长度与固定管理项行号保持不变", async () => {
@@ -714,8 +903,9 @@ describe("index 扩展集成与命令冒烟测试", () => {
 			);
 		}
 
-		const renderedRounds: string[][] = [];
-		let round = 0;
+		let before: string[] = [];
+		let after: string[] = [];
+		let call = 0;
 		(h.ctx as unknown as { mode: string }).mode = "tui";
 		(h.ctx.ui as unknown as { custom: unknown }).custom = async (
 			factory: (
@@ -725,6 +915,11 @@ describe("index 扩展集成与命令冒烟测试", () => {
 				done: (result: unknown) => void,
 			) => { render: (w: number) => string[]; handleInput: (d: string) => void },
 		) => {
+			call++;
+			let resolveDone: (value: unknown) => void = () => {};
+			const result = new Promise<unknown>((resolve) => {
+				resolveDone = resolve;
+			});
 			let finished = false;
 			const comp = factory(
 				{ requestRender: () => {} },
@@ -732,34 +927,40 @@ describe("index 扩展集成与命令冒烟测试", () => {
 				{},
 				() => {
 					finished = true;
+					resolveDone(undefined);
 				},
 			);
-			renderedRounds.push(comp.render(100));
-			if (round === 0) {
-				round++;
-				// 首项为「重置全部模型健康状态」，按 Enter 执行重置后重新渲染列表
+
+			if (call > 1) {
+				// 重置面板：按 Enter 重置第一个异常模型
 				comp.handleInput("\r");
-			} else if (!finished) {
-				comp.handleInput("\x1b");
+				return result;
 			}
+
+			// 健康页首项为「重置冷却」，按 Enter 打开重置面板
+			before = comp.render(100);
+			comp.handleInput("\r");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			after = comp.render(100);
+			if (!finished) comp.handleInput("\x1b");
+			return result;
 		};
 
 		await h.run("health manage");
 
-		assert.equal(renderedRounds.length, 2);
-		const before = renderedRounds[0]!;
-		const after = renderedRounds[1]!;
+		assert.equal(call, 2);
 		// 重置前后总行数与每一固定项所在行号完全一致
 		assert.equal(before.length, after.length);
 		assert.equal(
-			before.findIndex((l) => l.includes("健康冷却追踪")),
-			after.findIndex((l) => l.includes("健康冷却追踪")),
+			before.findIndex((l) => l.includes("健康追踪")),
+			after.findIndex((l) => l.includes("健康追踪")),
 		);
 		assert.equal(
-			before.findIndex((l) => l.split("│")[0]!.includes("openai/gpt-4o-mini")),
-			after.findIndex((l) => l.split("│")[0]!.includes("openai/gpt-4o-mini")),
+			before.findIndex((l) => l.includes("冷却时长")),
+			after.findIndex((l) => l.includes("冷却时长")),
 		);
 		assert.equal(before.some((l) => l.includes("1 个异常")), true);
 		assert.equal(after.some((l) => l.includes("全部健康")), true);
+		assert.equal(h.notifications.some((n) => n.includes("已重置模型健康状态: openai/gpt-4o-mini")), true);
 	});
 });

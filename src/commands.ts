@@ -4,7 +4,10 @@ import { buildCandidatePool, discoverCandidatesFromRegistry, isVirtualCatalogMod
 import {
 	buildClassifierContext,
 	buildClassifierInputSummary,
+	listSystemOneModels,
+	probeClassifier,
 	readPiClassifierEndpointHints,
+	resolveClassifierApiKeyEnv,
 	resolveClassifierChain,
 	resolveCustomClassifierTarget,
 	runClassifierDecision,
@@ -13,6 +16,17 @@ import { modelKey, parseModelKey } from "./config.ts";
 import { MAX_CLASSIFIER_TIMEOUT_MS, MIN_CLASSIFIER_TIMEOUT_MS } from "./constants.ts";
 import { resolveThinkingLevel } from "./effort.ts";
 import type { ModelHealthTracker } from "./health.ts";
+import {
+	boolLabel,
+	classifierApiLabel,
+	compactPath,
+	costTierLabel,
+	modeLabel,
+	scopeLabel,
+	stripUrlProtocol,
+	thinkingModeLabel,
+	triggerLabel,
+} from "./labels.ts";
 import type {
 	CandidateModelPatch,
 	CandidateModelProfile,
@@ -25,11 +39,8 @@ import type {
 	SupportedClassifierApi,
 } from "./types.ts";
 import {
-	classifierChoiceToPatch,
 	type DetailTone,
-	formatClassifierChoice,
 	type MenuPanelItem,
-	openFusionSettingsPanel,
 	openTabbedSplitWorkspace,
 	selectMenuPanel,
 	type SummarySegment,
@@ -56,10 +67,10 @@ export interface FusionCommandRuntime {
 
 const SUBCOMMANDS = [
 	{ value: "status", label: "status", description: "查看路由器当前状态与配置摘要" },
-	{ value: "explain", label: "explain", description: "查看最近一次路由决策的完整诊断详情" },
-	{ value: "config", label: "config", description: "打开分区式路由策略与界面设置面板" },
-	{ value: "models", label: "models", description: "管理候选物理模型池" },
-	{ value: "classifier", label: "classifier", description: "查看或配置专用决策分类器" },
+	{ value: "explain", label: "explain", description: "查看最近一次路由决策详情" },
+	{ value: "config", label: "config", description: "打开控制中心的策略页" },
+	{ value: "models", label: "models", description: "打开控制中心的模型页" },
+	{ value: "classifier", label: "classifier", description: "打开控制中心的决策页" },
 	{ value: "health", label: "health", description: "查看或管理模型健康冷却状态" },
 	{ value: "mode", label: "mode", description: "切换运行模式 (auto / observe / on / off)" },
 	{ value: "enable", label: "enable", description: "启用动态路由" },
@@ -125,10 +136,6 @@ function formatDurationSeconds(ms: number): string {
 	return `${Math.ceil(ms / 1000)}s`;
 }
 
-function boolText(value: boolean): string {
-	return value ? "开启" : "关闭";
-}
-
 function boolTone(value: boolean): DetailTone {
 	return value ? "success" : "dim";
 }
@@ -137,8 +144,26 @@ function shortModelLabel(key: string): string {
 	return parseModelKey(key)?.id ?? key;
 }
 
-function scopeLabel(scope: SaveScope): string {
-	return scope === "project" ? "项目配置" : "全局配置";
+/** 提取 URL 的主机（含端口），用于在有限列宽内展示端点地址 */
+function urlHost(url: string): string {
+	try {
+		return new URL(url).host;
+	} catch {
+		return stripUrlProtocol(url);
+	}
+}
+
+/** 决策分类器选择项的展示值 */
+function formatClassifierChoice(config: FusionRouterConfig): string {
+	return config.classifier.provider === "auto" ? "auto" : `${config.classifier.provider}/${config.classifier.model}`;
+}
+
+/** 将决策分类器选择项转换为配置补丁；无法解析时返回 undefined */
+function classifierChoiceToPatch(choice: string): PartialFusionRouterConfig | undefined {
+	if (choice === "auto") return { classifier: { provider: "auto" } };
+	const parsed = parseModelKey(choice);
+	if (!parsed) return undefined;
+	return { classifier: { provider: parsed.provider, model: parsed.id } };
 }
 
 function buildHeaderBadge(config: FusionRouterConfig, scope: SaveScope): { text: string; tone: DetailTone } {
@@ -167,18 +192,21 @@ function sendCommandOutput(ctx: ExtensionCommandContext, text: string, level: "i
 	}
 }
 
-/** 保存配置补丁并输出结果；保存失败时输出错误并返回 undefined */
+/**
+ * 保存配置补丁；省略 describe 时静默保存（面板内由界面就地反馈）。
+ * 保存失败时输出错误并返回 undefined
+ */
 function applyConfigPatch(
 	ctx: ExtensionCommandContext,
 	runtime: FusionCommandRuntime,
 	patch: PartialFusionRouterConfig,
-	describe: (config: FusionRouterConfig, savedPath: string) => string,
+	describe?: (config: FusionRouterConfig, savedPath: string) => string,
 	scope?: SaveScope,
 ): FusionRouterConfig | undefined {
 	try {
 		const { config, savedPath } = runtime.updateAndSaveConfig(patch, scope);
 		updateRouterStatusBar(ctx, config, runtime.getLastState());
-		sendCommandOutput(ctx, describe(config, savedPath));
+		if (describe) sendCommandOutput(ctx, describe(config, savedPath));
 		return config;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
@@ -258,28 +286,28 @@ function buildExplainLines(state: FusionRouteState | undefined): string[] {
 
 	const d = state.lastDecision;
 	const lines = [
-		`最近一次路由决策详情`,
-		`派发模型: ${d.model} (${d.thinkingLevel})`,
-		`触发类型: ${d.trigger}`,
-		`决策说明: ${d.reason}`,
+		`最近一次路由决策`,
+		`派发模型: ${shortModelLabel(d.model)} (${d.thinkingLevel})`,
+		`触发: ${triggerLabel(d.trigger)}`,
+		`说明: ${d.reason}`,
 	];
 
 	if (d.classifierModel) {
-		lines.push(`决策分类器: ${d.classifierModel}${d.latencyMs !== undefined ? ` (${d.latencyMs}ms)` : ""}`);
+		lines.push(`决策模型: ${shortModelLabel(d.classifierModel)}${d.latencyMs !== undefined ? ` (${d.latencyMs}ms)` : ""}`);
 	}
 	if (d.recommendedModel) {
 		const confText = d.confidence !== undefined ? ` (置信度 ${Math.round(d.confidence * 100)}%)` : "";
-		lines.push(`分类器推荐: ${d.recommendedModel}${confText}`);
+		lines.push(`推荐模型: ${shortModelLabel(d.recommendedModel)}${confText}`);
 	}
 	if (d.switchBenefit) {
 		const benefitConf =
 			d.switchBenefitConfidence !== undefined ? ` (置信度 ${Math.round(d.switchBenefitConfidence * 100)}%)` : "";
-		lines.push(`切换收益评估: ${d.switchBenefit}${benefitConf}`);
+		lines.push(`切换收益: ${d.switchBenefit}${benefitConf}`);
 	}
 
 	lines.push(
-		`当前轮次统计: 延续步数 ${state.continuationSteps} | 连续工具错误 ${state.consecutiveToolErrors}`,
-		`已尝试模型: ${state.attemptedModels.join(", ") || "无"}`,
+		`延续步数 ${state.continuationSteps} · 连续工具错误 ${state.consecutiveToolErrors}`,
+		`已尝试: ${state.attemptedModels.map(shortModelLabel).join(", ") || "无"}`,
 	);
 
 	return lines;
@@ -333,6 +361,7 @@ function clearCustomClassifierEndpoint(
 	runtime: FusionCommandRuntime,
 	config: FusionRouterConfig,
 	scope?: SaveScope,
+	options?: { silent?: boolean },
 ): void {
 	const custom = resolveCustomClassifierTarget(config.classifier);
 	const provider = config.classifier.provider;
@@ -341,22 +370,24 @@ function clearCustomClassifierEndpoint(
 		ctx,
 		runtime,
 		{ classifier: { customEndpoint: null, ...(resetProvider ? { provider: "auto" } : {}) } },
-		(_cfg, savedPath) => `已清除自定义决策端点（已保存至 ${savedPath}）`,
+		options?.silent ? undefined : (_cfg, savedPath) => `已清除自定义决策端点（已保存至 ${savedPath}）`,
 		scope,
 	);
 }
 
+/** 导入 pi-classifier 的端点设置；返回是否已写入配置 */
 function importClassifierEndpoint(
 	ctx: ExtensionCommandContext,
 	runtime: FusionCommandRuntime,
 	scope?: SaveScope,
-): void {
+	options?: { silent?: boolean },
+): boolean {
 	const hints = readPiClassifierEndpointHints();
 	if (!hints.baseUrl) {
 		sendCommandOutput(ctx, "未在全局 settings.json 中检测到可导入的分类器端点设置。", "warning");
-		return;
+		return false;
 	}
-	applyConfigPatch(
+	const saved = applyConfigPatch(
 		ctx,
 		runtime,
 		{
@@ -366,9 +397,10 @@ function importClassifierEndpoint(
 				customEndpoint: { baseUrl: hints.baseUrl, importFromPiClassifier: true },
 			},
 		},
-		(_cfg, savedPath) => `已导入分类器端点 ${hints.baseUrl}（已保存至 ${savedPath}）`,
+		options?.silent ? undefined : (_cfg, savedPath) => `已导入分类器端点 ${hints.baseUrl}（已保存至 ${savedPath}）`,
 		scope,
 	);
+	return saved !== undefined;
 }
 
 function validateEndpointUrl(rawUrl: string): string | undefined {
@@ -440,63 +472,139 @@ function handleClassifierEndpoint(
 	);
 }
 
-/** 交互式配置自定义决策端点 */
-async function configureCustomEndpointInteractive(
+/** 决策端点协议的行内说明 */
+const CLASSIFIER_API_HINTS: Readonly<Record<SupportedClassifierApi, string>> = {
+	"typesafe-system-one": "System One 原生协议，POST /systemone",
+	"cloudflare-workers-ai-system-one": "Workers AI REST，POST /run",
+	"openai-decisions": "OpenAI Decisions，POST /decisions",
+};
+
+/**
+ * 保存 System One 端点补丁：端点配置变更后统一回退到自动发现，使自定义端点优先生效。
+ * 返回是否保存成功
+ */
+function applySystemOnePatch(
+	ctx: ExtensionCommandContext,
+	runtime: FusionCommandRuntime,
+	patch: NonNullable<PartialFusionRouterConfig["classifier"]>,
+	scope: SaveScope,
+): boolean {
+	return applyConfigPatch(ctx, runtime, { classifier: { provider: "auto", ...patch } }, undefined, scope) !== undefined;
+}
+
+/** 交互式修改 System One 端点地址 */
+async function editSystemOneBaseUrl(
 	ctx: ExtensionCommandContext,
 	runtime: FusionCommandRuntime,
 	scope: SaveScope,
 ): Promise<void> {
-	const current = runtime.getLoadedConfig().config.classifier.customEndpoint;
-	const rawUrl = await ctx.ui.input("自定义决策端点地址（http:// 或 https://）", current?.baseUrl ?? "https://");
-	if (rawUrl === undefined || !rawUrl.trim()) return;
-	const baseUrl = validateEndpointUrl(rawUrl);
+	const current = resolveCustomClassifierTarget(runtime.getLoadedConfig().config.classifier)?.baseUrl;
+	const raw = await ctx.ui.input("System One 端点地址（http:// 或 https://）", current ?? "https://");
+	if (raw === undefined || !raw.trim()) return;
+	const baseUrl = validateEndpointUrl(raw);
 	if (!baseUrl) {
-		sendCommandOutput(ctx, `端点地址无效：${rawUrl.trim()}`, "warning");
+		sendCommandOutput(ctx, `端点地址无效：${raw.trim()}`, "warning");
 		return;
 	}
+	applySystemOnePatch(ctx, runtime, { customEndpoint: { baseUrl, importFromPiClassifier: false } }, scope);
+}
 
-	const apiChoice = await ctx.ui.select("选择决策端点协议类型", [...CLASSIFIER_APIS]);
-	if (!apiChoice) return;
-	const api = apiChoice as SupportedClassifierApi;
+/** 交互式修改 System One 模型：端点提供模型列表时先选择，否则手动输入 */
+async function editSystemOneModel(
+	ctx: ExtensionCommandContext,
+	runtime: FusionCommandRuntime,
+	scope: SaveScope,
+): Promise<void> {
+	const config = runtime.getLoadedConfig().config;
+	const target = resolveCustomClassifierTarget(config.classifier);
+	const current = target?.modelId ?? config.classifier.model;
+	const manualOption = "手动输入…";
 
-	const rawEnv = await ctx.ui.input(
-		"密钥环境变量名（留空使用默认 CLASSIFIER_API_KEY / TYPESAFE_API_KEY）",
-		current?.apiKeyEnv ?? "",
-	);
-	if (rawEnv === undefined) return;
-	const trimmedEnv = rawEnv.trim();
-	let apiKeyEnv = "";
-	if (trimmedEnv) {
-		if (!/^\$?[A-Za-z_][A-Za-z0-9_]*$/.test(trimmedEnv)) {
-			sendCommandOutput(ctx, `环境变量名格式无效：${trimmedEnv}`, "warning");
-			return;
+	if (target?.api === "typesafe-system-one") {
+		const keyEnv = resolveClassifierApiKeyEnv(config.classifier.customEndpoint ?? {});
+		const apiKey = keyEnv.isSet ? process.env[keyEnv.name] : undefined;
+		const ids = await listSystemOneModels({ baseUrl: target.baseUrl, apiKey });
+		if (ids.length > 0) {
+			const picked = await selectMenuPanel(ctx, {
+				title: "选择 System One 模型",
+				items: [
+					...ids.map((id) => ({
+						value: id,
+						label: id,
+						valueBadge: id === current ? "当前" : undefined,
+						valueTone: id === current ? ("success" as DetailTone) : undefined,
+					})),
+					{ value: manualOption, label: manualOption, hint: "输入端点支持的其他模型 ID" },
+				],
+				initialValue: current,
+			});
+			if (!picked) return;
+			if (picked !== manualOption) {
+				applySystemOnePatch(ctx, runtime, { model: picked }, scope);
+				return;
+			}
 		}
-		apiKeyEnv = trimmedEnv.replace(/^\$/, "");
 	}
 
-	applyConfigPatch(
-		ctx,
-		runtime,
-		{
-			classifier: {
-				provider: "auto",
-				customEndpoint: {
-					baseUrl,
-					api,
-					apiKeyEnv,
-					importFromPiClassifier: false,
-				},
-			},
-		},
-		(_cfg, savedPath) => `已配置自定义决策端点 ${baseUrl} (${api})（已保存至 ${savedPath}）`,
-		scope,
+	const raw = await ctx.ui.input("System One 模型 ID", current);
+	if (raw === undefined) return;
+	const model = raw.trim();
+	if (!model) {
+		sendCommandOutput(ctx, "模型 ID 不能为空。", "warning");
+		return;
+	}
+	applySystemOnePatch(ctx, runtime, { model }, scope);
+}
+
+/** 交互式修改决策端点协议 */
+async function editSystemOneApi(
+	ctx: ExtensionCommandContext,
+	runtime: FusionCommandRuntime,
+	scope: SaveScope,
+): Promise<void> {
+	const current = resolveCustomClassifierTarget(runtime.getLoadedConfig().config.classifier)?.api ?? "typesafe-system-one";
+	const picked = await selectMenuPanel(ctx, {
+		title: "决策端点协议",
+		items: CLASSIFIER_APIS.map((api) => ({
+			value: api,
+			label: classifierApiLabel(api),
+			valueBadge: api === current ? "当前" : undefined,
+			valueTone: api === current ? ("success" as DetailTone) : undefined,
+			hint: CLASSIFIER_API_HINTS[api],
+		})),
+		initialValue: current,
+	});
+	if (!picked || picked === current) return;
+	applySystemOnePatch(ctx, runtime, { customEndpoint: { api: picked as SupportedClassifierApi } }, scope);
+}
+
+/** 交互式修改决策端点的密钥环境变量名 */
+async function editSystemOneApiKeyEnv(
+	ctx: ExtensionCommandContext,
+	runtime: FusionCommandRuntime,
+	scope: SaveScope,
+): Promise<void> {
+	const custom = runtime.getLoadedConfig().config.classifier.customEndpoint ?? {};
+	const raw = await ctx.ui.input(
+		"密钥环境变量名（留空使用默认 CLASSIFIER_API_KEY / TYPESAFE_API_KEY）",
+		custom.apiKeyEnv ?? "",
 	);
+	if (raw === undefined) return;
+	const trimmed = raw.trim();
+	if (trimmed && !/^\$?[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed)) {
+		sendCommandOutput(ctx, `环境变量名格式无效：${trimmed}`, "warning");
+		return;
+	}
+	const apiKeyEnv = trimmed.replace(/^\$/, "");
+	if (apiKeyEnv === (custom.apiKeyEnv ?? "")) return;
+	applySystemOnePatch(ctx, runtime, { customEndpoint: { apiKeyEnv } }, scope);
 }
 
 async function promptClassifierTimeout(
 	ctx: ExtensionCommandContext,
 	runtime: FusionCommandRuntime,
 	scope: SaveScope,
+	options?: { silent?: boolean },
 ): Promise<void> {
 	const config = runtime.getLoadedConfig().config;
 	const raw = await ctx.ui.input(
@@ -517,7 +625,7 @@ async function promptClassifierTimeout(
 		ctx,
 		runtime,
 		{ classifier: { timeoutMs: num } },
-		(_cfg, savedPath) => `已将分类器超时时间设置为 ${num}ms（已保存至 ${savedPath}）`,
+		options?.silent ? undefined : (_cfg, savedPath) => `已将分类器超时时间设置为 ${num}ms（已保存至 ${savedPath}）`,
 		scope,
 	);
 }
@@ -526,6 +634,7 @@ async function promptClassifierMinConfidence(
 	ctx: ExtensionCommandContext,
 	runtime: FusionCommandRuntime,
 	scope: SaveScope,
+	options?: { silent?: boolean },
 ): Promise<void> {
 	const config = runtime.getLoadedConfig().config;
 	const raw = await ctx.ui.input("分类器最低置信度（0~1）", String(config.classifier.minConfidence));
@@ -539,148 +648,53 @@ async function promptClassifierMinConfidence(
 		ctx,
 		runtime,
 		{ classifier: { minConfidence: num } },
-		(_cfg, savedPath) => `已将分类器最低置信度设置为 ${num}（已保存至 ${savedPath}）`,
+		options?.silent ? undefined : (_cfg, savedPath) => `已将分类器最低置信度设置为 ${num}（已保存至 ${savedPath}）`,
 		scope,
 	);
 }
 
-/** 交互式决策分类器查看与管理菜单（单栏固定列表） */
-async function openClassifierManager(
+/** 交互式选择决策模型：自动发现或已检测到的专用决策模型 */
+async function chooseDecisionModel(
 	ctx: ExtensionCommandContext,
 	runtime: FusionCommandRuntime,
-	options?: { scopeRef?: ScopeRef; exitOnSelectClassifier?: boolean },
+	chain: readonly DiscoveredClassifier[],
+	scope: SaveScope,
 ): Promise<void> {
-	const scopeRef: ScopeRef = options?.scopeRef ?? { value: defaultSaveScope(runtime) };
-	let lastSelectedId: string | undefined;
+	const config = runtime.getLoadedConfig().config;
+	const current = formatClassifierChoice(config);
+	const autoChoice = "auto";
 
-	for (;;) {
-		const config = runtime.getLoadedConfig().config;
-		const { text, chain, custom } = await buildClassifierReport(ctx, config);
-		const current = formatClassifierChoice(config);
-		const classifierChoices = Array.from(new Set(["auto", ...chain.map((c) => c.key)]));
+	const items: MenuPanelItem[] = [
+		{
+			value: autoChoice,
+			label: "自动发现",
+			valueBadge: current === autoChoice ? "当前" : undefined,
+			valueTone: current === autoChoice ? "success" : undefined,
+			hint: chain.length > 0 ? `按优先级选用，首选 ${shortModelLabel(chain[0]!.key)}` : "当前未检测到可用决策模型",
+		},
+		...chain.map((entry): MenuPanelItem => {
+			const parsed = parseModelKey(entry.key);
+			const isCurrent = entry.key === current;
+			return {
+				value: entry.key,
+				label: parsed?.id ?? entry.key,
+				valueBadge: isCurrent ? "当前" : undefined,
+				valueTone: isCurrent ? "success" : undefined,
+				hint: parsed?.provider ?? entry.key,
+				selectLabel: isCurrent ? `${entry.key}（当前）` : entry.key,
+			};
+		}),
+	];
 
-		const items: MenuPanelItem[] = [
-			...classifierChoices.map((choice): MenuPanelItem => {
-				const isCurrent = choice === current;
-				const matched = chain.find((c) => c.key === choice);
-				const hint =
-					choice === "auto"
-						? chain.length > 0
-							? `自动发现 · 首选 ${chain[0]!.key}（共 ${chain.length} 个可用）`
-							: "按内置优先级自动发现（当前未检测到可用分类器）"
-						: `来源: ${matched?.source ?? "显式配置"}`;
-				return {
-					value: `cls:${choice}`,
-					label: choice,
-					valueBadge: isCurrent ? "当前" : undefined,
-					valueTone: isCurrent ? "success" : undefined,
-					hint,
-					selectLabel: isCurrent ? `${choice}（当前）` : choice,
-				};
-			}),
-			{
-				value: "__configure_endpoint__",
-				label: "配置自定义决策端点",
-				valueBadge: custom ? "已配置" : "未配置",
-				valueTone: custom ? "success" : "dim",
-				hint: custom ? `${custom.baseUrl} (${custom.api})` : "配置兼容的自定义决策端点地址、协议与密钥变量",
-			},
-			{
-				value: "__import_endpoint__",
-				label: "导入全局分类器端点",
-				valueBadge: "导入 ›",
-				valueTone: "muted",
-				hint: "从 Pi 全局 settings.json 导入 classifier 端点设置",
-			},
-			{
-				value: "__clear_endpoint__",
-				label: "清除自定义决策端点",
-				valueBadge: config.classifier.customEndpoint ? "清除" : "无",
-				valueTone: config.classifier.customEndpoint ? "warning" : "dim",
-				hint: config.classifier.customEndpoint ? "清除自定义端点并回退自动发现" : "当前未配置自定义端点",
-			},
-			{
-				value: "__timeout__",
-				label: "超时时间",
-				valueBadge: `${config.classifier.timeoutMs}ms`,
-				valueTone: "text",
-				hint: `范围 ${MIN_CLASSIFIER_TIMEOUT_MS}~${MAX_CLASSIFIER_TIMEOUT_MS}ms，超时后降级至备选分类器`,
-			},
-			{
-				value: "__confidence__",
-				label: "最低置信度",
-				valueBadge: String(config.classifier.minConfidence),
-				valueTone: "text",
-				hint: "范围 0~1，低于该置信度时回退默认模型",
-			},
-			{
-				value: "__scope__",
-				label: "保存位置",
-				valueBadge: scopeLabel(scopeRef.value),
-				valueTone: "accent",
-				hint: scopeRef.value === "project" ? "写入 .pi/fusion-router.json" : "写入 ~/.pi/agent/fusion-router.json",
-			},
-		];
-
-		const picked = await selectMenuPanel(ctx, {
-			title: "专用决策分类器管理",
-			headerBadge: buildHeaderBadge(config, scopeRef.value),
-			details: text,
-			items,
-			initialValue: lastSelectedId,
-			listRows: 10,
-		});
-		if (!picked) return;
-		lastSelectedId = picked;
-
-		if (picked === "__scope__") {
-			scopeRef.value = scopeRef.value === "project" ? "global" : "project";
-			continue;
-		}
-		if (picked === "__configure_endpoint__") {
-			await configureCustomEndpointInteractive(ctx, runtime, scopeRef.value);
-			continue;
-		}
-		if (picked === "__import_endpoint__") {
-			importClassifierEndpoint(ctx, runtime, scopeRef.value);
-			continue;
-		}
-		if (picked === "__clear_endpoint__") {
-			if (!config.classifier.customEndpoint) {
-				sendCommandOutput(ctx, "当前未配置自定义决策端点。", "info");
-				continue;
-			}
-			clearCustomClassifierEndpoint(ctx, runtime, config, scopeRef.value);
-			continue;
-		}
-		if (picked === "__timeout__") {
-			await promptClassifierTimeout(ctx, runtime, scopeRef.value);
-			continue;
-		}
-		if (picked === "__confidence__") {
-			await promptClassifierMinConfidence(ctx, runtime, scopeRef.value);
-			continue;
-		}
-
-		if (!picked.startsWith("cls:")) continue;
-		const choice = picked.slice(4);
-		if (choice !== current) {
-			const patch = classifierChoiceToPatch(choice);
-			if (patch) {
-				applyConfigPatch(
-					ctx,
-					runtime,
-					patch,
-					(cfg, savedPath) =>
-						choice === "auto"
-							? `已将决策分类器切换为 auto 自动发现（已保存至 ${savedPath}）`
-							: `已将决策分类器设置为 ${formatClassifierChoice(cfg)}（已保存至 ${savedPath}）`,
-					scopeRef.value,
-				);
-			}
-		}
-		if (options?.exitOnSelectClassifier) return;
-	}
+	const picked = await selectMenuPanel(ctx, {
+		title: "选择决策模型",
+		headerBadge: buildHeaderBadge(config, scope),
+		items,
+		initialValue: current,
+	});
+	if (!picked || picked === current) return;
+	const patch = classifierChoiceToPatch(picked);
+	if (patch) applyConfigPatch(ctx, runtime, patch, undefined, scope);
 }
 
 async function handleClassifier(
@@ -694,7 +708,7 @@ async function handleClassifier(
 
 	if (!sub) {
 		if (ctx.hasUI) {
-			await openClassifierManager(ctx, runtime, { exitOnSelectClassifier: true });
+			await openFusionHub(ctx, runtime, { initialTab: "decision" });
 		} else {
 			await listClassifiers(ctx, config);
 		}
@@ -857,17 +871,12 @@ function getModelStatusBadge(
 		return { text: `冷却 ${formatDurationSeconds(health.remainingCooldownMs)}`, tone: "warning" };
 	}
 	if (config.defaultModel === entry.key) return { text: "★ 默认", tone: "accent" };
-	return { text: `启用 P${p.priority}`, tone: "success" };
+	return { text: "启用", tone: "success" };
 }
 
-function formatModelInlineHint(entry: ManagedModelEntry, includePriority: boolean): string {
-	const p = entry.profile;
-	const parts: string[] = [];
-	if (includePriority) parts.push(`P${p.priority}`);
-	parts.push(p.costTier);
-	if (p.defaultThinking) parts.push(`思考 ${p.defaultThinking}`);
-	if (p.specialty) parts.push(p.specialty);
-	return parts.join(" · ");
+/** 将多行文本压成单行预览，用于行内说明 */
+function previewText(text: string | undefined): string {
+	return (text ?? "").replace(/\s+/g, " ").trim();
 }
 
 function listModels(ctx: ExtensionCommandContext, runtime: FusionCommandRuntime): void {
@@ -885,7 +894,12 @@ function listModels(ctx: ExtensionCommandContext, runtime: FusionCommandRuntime)
 	sendCommandOutput(ctx, lines.join("\n"));
 }
 
-function importModels(ctx: ExtensionCommandContext, runtime: FusionCommandRuntime, scope?: SaveScope): void {
+function importModels(
+	ctx: ExtensionCommandContext,
+	runtime: FusionCommandRuntime,
+	scope?: SaveScope,
+	options?: { silent?: boolean },
+): void {
 	const discovered = discoverCandidatesFromRegistry(ctx.modelRegistry.getAvailable());
 	if (discovered.length === 0) {
 		sendCommandOutput(ctx, "未发现可导入的已认证物理模型。", "warning");
@@ -895,7 +909,7 @@ function importModels(ctx: ExtensionCommandContext, runtime: FusionCommandRuntim
 		ctx,
 		runtime,
 		{ models: discovered },
-		(_cfg, savedPath) => `已导入 ${discovered.length} 个候选物理模型并保存至 ${savedPath}`,
+		options?.silent ? undefined : (_cfg, savedPath) => `已导入 ${discovered.length} 个候选物理模型并保存至 ${savedPath}`,
 		scope,
 	);
 }
@@ -906,6 +920,7 @@ function setModelEnabled(
 	rawKey: string | undefined,
 	enabled: boolean,
 	scope?: SaveScope,
+	options?: { silent?: boolean },
 ): void {
 	const config = runtime.getLoadedConfig().config;
 	const target = resolveManagedModelKey(ctx, config, rawKey);
@@ -921,7 +936,9 @@ function setModelEnabled(
 		ctx,
 		runtime,
 		buildModelChangePatch(ctx, config, { provider: target.provider, id: target.id, enabled }),
-		(_cfg, savedPath) => `已${enabled ? "启用" : "停用"}候选模型 ${target.key}（已保存至 ${savedPath}）`,
+		options?.silent
+			? undefined
+			: (_cfg, savedPath) => `已${enabled ? "启用" : "停用"}候选模型 ${target.key}（已保存至 ${savedPath}）`,
 		scope,
 	);
 }
@@ -931,11 +948,17 @@ function setDefaultModel(
 	runtime: FusionCommandRuntime,
 	rawKey: string | undefined,
 	scope?: SaveScope,
+	options?: { silent?: boolean },
 ): void {
 	const config = runtime.getLoadedConfig().config;
 	if (rawKey?.toLowerCase() === "clear") {
-		applyConfigPatch(ctx, runtime, { defaultModel: "" }, (_cfg, savedPath) =>
-			`已清除默认回退模型（已保存至 ${savedPath}）`, scope);
+		applyConfigPatch(
+			ctx,
+			runtime,
+			{ defaultModel: "" },
+			options?.silent ? undefined : (_cfg, savedPath) => `已清除默认回退模型（已保存至 ${savedPath}）`,
+			scope,
+		);
 		return;
 	}
 	const target = resolveManagedModelKey(ctx, config, rawKey);
@@ -943,8 +966,13 @@ function setDefaultModel(
 		sendCommandOutput(ctx, target, "warning");
 		return;
 	}
-	applyConfigPatch(ctx, runtime, { defaultModel: target.key }, (_cfg, savedPath) =>
-		`已将默认回退模型设置为 ${target.key}（已保存至 ${savedPath}）`, scope);
+	applyConfigPatch(
+		ctx,
+		runtime,
+		{ defaultModel: target.key },
+		options?.silent ? undefined : (_cfg, savedPath) => `已将默认回退模型设置为 ${target.key}（已保存至 ${savedPath}）`,
+		scope,
+	);
 }
 
 function setModelField(
@@ -954,6 +982,7 @@ function setModelField(
 	field: string | undefined,
 	value: string,
 	scope?: SaveScope,
+	options?: { silent?: boolean },
 ): void {
 	const config = runtime.getLoadedConfig().config;
 	const target = resolveManagedModelKey(ctx, config, rawKey);
@@ -974,204 +1003,158 @@ function setModelField(
 		ctx,
 		runtime,
 		buildModelChangePatch(ctx, config, { provider: target.provider, id: target.id, ...parsed.patch }),
-		(_cfg, savedPath) => `已更新候选模型 ${target.key} 的 ${field}（已保存至 ${savedPath}）`,
+		options?.silent ? undefined : (_cfg, savedPath) => `已更新候选模型 ${target.key} 的 ${field}（已保存至 ${savedPath}）`,
 		scope,
 	);
 }
 
-/** 交互式查看并编辑单个候选模型（单栏固定列表） */
+/** 交互式查看并编辑单个候选模型（单栏固定列表，修改后保持打开直至退出） */
 async function editManagedModel(
 	ctx: ExtensionCommandContext,
 	runtime: FusionCommandRuntime,
 	key: string,
 	scope: SaveScope,
 ): Promise<void> {
-	const config = runtime.getLoadedConfig().config;
-	const entry = listManagedModels(ctx, config).entries.find((e) => e.key === key);
-	if (!entry) return;
-	const p = entry.profile;
-	const isDefault = config.defaultModel === key;
-
-	const items: MenuPanelItem[] = [
-		{
-			value: "toggleEnabled",
-			label: "启用状态",
-			valueBadge: p.enabled ? "已启用" : "已停用",
-			valueTone: boolTone(p.enabled),
-			hint: p.enabled ? "Enter 停用该候选模型" : "Enter 重新启用该候选模型",
-		},
-		{
-			value: "toggleDefault",
-			label: "默认回退模型",
-			valueBadge: isDefault ? "当前默认" : "否",
-			valueTone: isDefault ? "accent" : "dim",
-			hint: isDefault ? "Enter 取消默认回退设置" : "分类器不可用或观察模式时派发该模型",
-		},
-		{
-			value: "priority",
-			label: "优先级",
-			valueBadge: String(p.priority),
-			valueTone: "text",
-			hint: "1~100 整数，越高越优先作为默认与回退首选",
-		},
-		{
-			value: "costTier",
-			label: "成本档位",
-			valueBadge: p.costTier,
-			valueTone: "text",
-			hint: `可选 ${COST_TIERS.join(" / ")}，用于候选池收敛与成本权衡`,
-		},
-		{
-			value: "thinking",
-			label: "默认思考强度",
-			valueBadge: p.defaultThinking ?? "auto",
-			valueTone: p.defaultThinking ? "text" : "muted",
-			hint: "profile-default 模式或分类器未指定强度时使用",
-		},
-		{
-			value: "specialty",
-			label: "擅长场景",
-			valueBadge: p.specialty ? "已设置" : "未设置",
-			valueTone: p.specialty ? "success" : "dim",
-			hint: p.specialty || "Enter 打开编辑器填写擅长场景（供分类器参考）",
-		},
-		{
-			value: "avoid",
-			label: "不适用场景",
-			valueBadge: p.avoid ? "已设置" : "未设置",
-			valueTone: p.avoid ? "warning" : "dim",
-			hint: p.avoid || "Enter 打开编辑器填写（留空清除）",
-		},
-		{
-			value: "label",
-			label: "显示名称",
-			valueBadge: p.label || p.id,
-			valueTone: "muted",
-			hint: `模型标识: ${key}`,
-		},
-	];
-
-	const picked = await selectMenuPanel(ctx, {
-		title: `模型编辑：${key}`,
-		headerBadge: buildHeaderBadge(config, scope),
-		items,
-		listRows: 8,
-	});
-	if (!picked) return;
-
-	switch (picked) {
-		case "toggleEnabled":
-			setModelEnabled(ctx, runtime, key, !p.enabled, scope);
-			return;
-		case "toggleDefault":
-			setDefaultModel(ctx, runtime, isDefault ? "clear" : key, scope);
-			return;
-		case "priority": {
-			const value = await ctx.ui.input("优先级（1~100）", String(p.priority));
-			if (value === undefined || !value.trim()) return;
-			setModelField(ctx, runtime, key, "priority", value, scope);
-			return;
-		}
-		case "costTier": {
-			const value = await ctx.ui.select("成本档位", [...COST_TIERS]);
-			if (value) setModelField(ctx, runtime, key, "costTier", value, scope);
-			return;
-		}
-		case "thinking": {
-			const value = await ctx.ui.select("默认思考强度", ["auto", ...THINKING_LEVELS]);
-			if (value) setModelField(ctx, runtime, key, "thinking", value, scope);
-			return;
-		}
-		case "specialty": {
-			const value = await ctx.ui.editor("擅长场景", p.specialty);
-			if (value !== undefined) setModelField(ctx, runtime, key, "specialty", value, scope);
-			return;
-		}
-		case "avoid": {
-			const value = await ctx.ui.editor("不适用场景（留空表示清除）", p.avoid ?? "");
-			if (value !== undefined) setModelField(ctx, runtime, key, "avoid", value.trim() ? value : "clear", scope);
-			return;
-		}
-		case "label": {
-			const value = await ctx.ui.input("显示名称", p.label ?? p.id);
-			if (value !== undefined && value.trim()) setModelField(ctx, runtime, key, "label", value, scope);
-			return;
-		}
-	}
-}
-
-/** 交互式候选模型管理菜单（单栏固定列表） */
-async function openModelsManager(
-	ctx: ExtensionCommandContext,
-	runtime: FusionCommandRuntime,
-	scopeRef?: ScopeRef,
-): Promise<void> {
-	const activeScopeRef: ScopeRef = scopeRef ?? { value: defaultSaveScope(runtime) };
-	let lastPickedId: string | undefined;
+	const silent = { silent: true };
+	const autoThinking = "auto";
+	let lastPicked: string | undefined;
 
 	for (;;) {
 		const config = runtime.getLoadedConfig().config;
-		const { entries, discovered } = listManagedModels(ctx, config);
-		const healthTracker = runtime.getHealthTracker();
+		const entry = listManagedModels(ctx, config).entries.find((e) => e.key === key);
+		if (!entry) return;
+		const p = entry.profile;
+		const isDefault = config.defaultModel === key;
 
 		const items: MenuPanelItem[] = [
 			{
-				value: "__scope__",
-				label: "保存位置",
-				valueBadge: scopeLabel(activeScopeRef.value),
-				valueTone: "accent",
-				hint: activeScopeRef.value === "project" ? "写入 .pi/fusion-router.json" : "写入 ~/.pi/agent/fusion-router.json",
+				value: "toggleEnabled",
+				label: "启用",
+				valueBadge: p.enabled ? "已启用" : "已停用",
+				valueTone: boolTone(p.enabled),
+				hint: "Enter 切换",
 			},
 			{
-				value: "__import__",
-				label: "导入全部已认证物理模型",
-				valueBadge: "导入 ›",
-				valueTone: "muted",
-				hint: discovered ? "当前为自动发现，导入后写入配置文件固定候选池" : "将已认证物理模型同步至配置文件",
+				value: "toggleDefault",
+				label: "默认回退",
+				valueBadge: isDefault ? "当前默认" : "否",
+				valueTone: isDefault ? "accent" : "dim",
+				hint: "决策不可用时使用",
 			},
-			...entries.map((entry): MenuPanelItem => {
-				const badge = getModelStatusBadge(entry, config, healthTracker);
-				return {
-					value: `model:${entry.key}`,
-					label: entry.key,
-					valueBadge: badge.text,
-					valueTone: badge.tone,
-					hint: formatModelInlineHint(entry, !badge.text.includes(`P${entry.profile.priority}`)),
-					selectLabel: formatModelLine(entry, config, healthTracker),
-				};
-			}),
+			{
+				value: "priority",
+				label: "优先级",
+				valueBadge: String(p.priority),
+				valueTone: "text",
+				hint: "1~100，越大越优先",
+			},
+			{
+				value: "costTier",
+				label: "成本档位",
+				valueBadge: costTierLabel(p.costTier),
+				valueTone: "text",
+				hint: "经济 · 均衡 · 旗舰",
+			},
+			{
+				value: "thinking",
+				label: "思考强度",
+				valueBadge: p.defaultThinking ?? autoThinking,
+				valueTone: p.defaultThinking ? "text" : "muted",
+				hint: "决策未指定时使用",
+			},
+			{
+				value: "specialty",
+				label: "擅长场景",
+				valueBadge: p.specialty ? "已设置" : "未设置",
+				valueTone: p.specialty ? "success" : "dim",
+				hint: previewText(p.specialty) || "供决策模型参考",
+			},
+			{
+				value: "avoid",
+				label: "不适用场景",
+				valueBadge: p.avoid ? "已设置" : "未设置",
+				valueTone: p.avoid ? "warning" : "dim",
+				hint: previewText(p.avoid) || "留空表示不限制",
+			},
+			{
+				value: "label",
+				label: "显示名称",
+				valueBadge: p.label || p.id,
+				valueTone: "muted",
+				hint: entry.key,
+			},
 		];
 
-		const defaultNote = config.defaultModel ? ` • 默认模型：${config.defaultModel}` : "";
-		const plainSummary = discovered
-			? `自动发现 ${entries.length} 个模型，修改任意项后保存为配置${defaultNote}`
-			: `共 ${entries.length} 个配置模型${defaultNote}`;
-
 		const picked = await selectMenuPanel(ctx, {
-			title: `候选模型池 (${entries.length}${discovered ? " · 自动" : ""})`,
-			headerBadge: buildHeaderBadge(config, activeScopeRef.value),
-			details: plainSummary,
+			title: `模型 · ${p.id}`,
+			headerBadge: buildHeaderBadge(config, scope),
 			items,
-			initialValue: lastPickedId,
-			listRows: 10,
+			initialValue: lastPicked,
 		});
 		if (!picked) return;
-		lastPickedId = picked;
+		lastPicked = picked;
 
-		if (picked === "__scope__") {
-			activeScopeRef.value = activeScopeRef.value === "project" ? "global" : "project";
-			continue;
-		}
-		if (picked === "__import__") {
-			importModels(ctx, runtime, activeScopeRef.value);
-			continue;
-		}
-		if (picked.startsWith("model:")) {
-			await editManagedModel(ctx, runtime, picked.slice(6), activeScopeRef.value);
+		switch (picked) {
+			case "toggleEnabled":
+				setModelEnabled(ctx, runtime, key, !p.enabled, scope, silent);
+				break;
+			case "toggleDefault":
+				setDefaultModel(ctx, runtime, isDefault ? "clear" : key, scope, silent);
+				break;
+			case "priority": {
+				const value = await ctx.ui.input("优先级（1~100）", String(p.priority));
+				if (value !== undefined && value.trim()) setModelField(ctx, runtime, key, "priority", value, scope, silent);
+				break;
+			}
+			case "costTier": {
+				const value = await selectMenuPanel(ctx, {
+					title: "成本档位",
+					items: COST_TIERS.map((tier) => ({
+						value: tier,
+						label: costTierLabel(tier),
+						valueBadge: tier === p.costTier ? "当前" : undefined,
+						valueTone: tier === p.costTier ? ("success" as DetailTone) : undefined,
+					})),
+					initialValue: p.costTier,
+				});
+				if (value) setModelField(ctx, runtime, key, "costTier", value, scope, silent);
+				break;
+			}
+			case "thinking": {
+				const current = p.defaultThinking ?? autoThinking;
+				const value = await selectMenuPanel(ctx, {
+					title: "思考强度",
+					items: [autoThinking, ...THINKING_LEVELS].map((level) => ({
+						value: level,
+						label: level,
+						valueBadge: level === current ? "当前" : undefined,
+						valueTone: level === current ? ("success" as DetailTone) : undefined,
+					})),
+					initialValue: current,
+				});
+				if (value) setModelField(ctx, runtime, key, "thinking", value, scope, silent);
+				break;
+			}
+			case "specialty": {
+				const value = await ctx.ui.editor("擅长场景", p.specialty);
+				if (value !== undefined) setModelField(ctx, runtime, key, "specialty", value, scope, silent);
+				break;
+			}
+			case "avoid": {
+				const value = await ctx.ui.editor("不适用场景（留空表示清除）", p.avoid ?? "");
+				if (value !== undefined) setModelField(ctx, runtime, key, "avoid", value.trim() ? value : "clear", scope, silent);
+				break;
+			}
+			case "label": {
+				const value = await ctx.ui.input("显示名称", p.label ?? p.id);
+				if (value !== undefined && value.trim()) setModelField(ctx, runtime, key, "label", value, scope, silent);
+				break;
+			}
 		}
 	}
 }
 
+/** 交互式选择默认回退模型 */
 async function promptSelectDefaultModel(
 	ctx: ExtensionCommandContext,
 	runtime: FusionCommandRuntime,
@@ -1179,19 +1162,35 @@ async function promptSelectDefaultModel(
 ): Promise<void> {
 	const config = runtime.getLoadedConfig().config;
 	const { entries } = listManagedModels(ctx, config);
-	const clearChoice = "清除默认回退模型";
-	const modelChoices = entries.map((e) => (e.key === config.defaultModel ? `${e.key}（当前默认）` : e.key));
-	const chosen = await ctx.ui.select("选择默认回退模型", [
-		...(config.defaultModel ? [clearChoice] : []),
-		...modelChoices,
-	]);
-	if (!chosen) return;
-	if (chosen === clearChoice) {
-		setDefaultModel(ctx, runtime, "clear", scope);
-	} else {
-		const targetEntry = entries[modelChoices.indexOf(chosen)];
-		if (targetEntry) setDefaultModel(ctx, runtime, targetEntry.key, scope);
-	}
+	const clearChoice = "clear";
+
+	const picked = await selectMenuPanel(ctx, {
+		title: "默认回退模型",
+		headerBadge: buildHeaderBadge(config, scope),
+		items: [
+			{
+				value: clearChoice,
+				label: "按优先级",
+				valueBadge: config.defaultModel ? undefined : "当前",
+				valueTone: config.defaultModel ? undefined : "success",
+				hint: "使用优先级最高的可用模型",
+			},
+			...entries.map((entry) => {
+				const isCurrent = entry.key === config.defaultModel;
+				return {
+					value: entry.key,
+					label: entry.profile.id,
+					valueBadge: isCurrent ? "当前" : undefined,
+					valueTone: isCurrent ? ("success" as DetailTone) : undefined,
+					hint: entry.profile.provider,
+					selectLabel: isCurrent ? `${entry.key}（当前）` : entry.key,
+				};
+			}),
+		],
+		initialValue: config.defaultModel ?? clearChoice,
+	});
+	if (!picked || picked === config.defaultModel) return;
+	setDefaultModel(ctx, runtime, picked === clearChoice ? "clear" : picked, scope, { silent: true });
 }
 
 async function handleModels(ctx: ExtensionCommandContext, runtime: FusionCommandRuntime, restArgs: string): Promise<void> {
@@ -1200,7 +1199,7 @@ async function handleModels(ctx: ExtensionCommandContext, runtime: FusionCommand
 
 	if (!sub) {
 		if (ctx.hasUI) {
-			await openModelsManager(ctx, runtime);
+			await openFusionHub(ctx, runtime, { initialTab: "models" });
 		} else {
 			listModels(ctx, runtime);
 		}
@@ -1243,7 +1242,7 @@ function buildHealthReport(ctx: ExtensionCommandContext, runtime: FusionCommandR
 	const snapshots = tracker.listSnapshots(keys, config.health);
 
 	const lines = [
-		`冷却追踪：${boolText(config.health.enabled)}   故障自动转移：${boolText(config.health.autoFailover)}`,
+		`冷却追踪：${boolLabel(config.health.enabled)}   故障自动转移：${boolLabel(config.health.autoFailover)}`,
 		`冷却时长：${config.health.cooldownSeconds}s ~ ${config.health.maxCooldownSeconds}s`,
 		"",
 	];
@@ -1269,6 +1268,7 @@ async function promptCooldownSeconds(
 	ctx: ExtensionCommandContext,
 	runtime: FusionCommandRuntime,
 	scope: SaveScope,
+	options?: { silent?: boolean },
 ): Promise<void> {
 	const config = runtime.getLoadedConfig().config;
 	const raw = await ctx.ui.input("基础冷却时长（5~3600 秒）", String(config.health.cooldownSeconds));
@@ -1282,7 +1282,7 @@ async function promptCooldownSeconds(
 		ctx,
 		runtime,
 		{ health: { cooldownSeconds: num } },
-		(_cfg, savedPath) => `已将基础冷却时长设置为 ${num}s（已保存至 ${savedPath}）`,
+		options?.silent ? undefined : (_cfg, savedPath) => `已将基础冷却时长设置为 ${num}s（已保存至 ${savedPath}）`,
 		scope,
 	);
 }
@@ -1291,6 +1291,7 @@ async function promptMaxCooldownSeconds(
 	ctx: ExtensionCommandContext,
 	runtime: FusionCommandRuntime,
 	scope: SaveScope,
+	options?: { silent?: boolean },
 ): Promise<void> {
 	const config = runtime.getLoadedConfig().config;
 	const minAllowed = config.health.cooldownSeconds;
@@ -1308,149 +1309,9 @@ async function promptMaxCooldownSeconds(
 		ctx,
 		runtime,
 		{ health: { maxCooldownSeconds: num } },
-		(_cfg, savedPath) => `已将最大冷却时长设置为 ${num}s（已保存至 ${savedPath}）`,
+		options?.silent ? undefined : (_cfg, savedPath) => `已将最大冷却时长设置为 ${num}s（已保存至 ${savedPath}）`,
 		scope,
 	);
-}
-
-/** 交互式模型健康与冷却管理菜单（单栏固定顺序列表） */
-async function openHealthManager(
-	ctx: ExtensionCommandContext,
-	runtime: FusionCommandRuntime,
-	scopeRef?: ScopeRef,
-): Promise<void> {
-	const activeScopeRef: ScopeRef = scopeRef ?? { value: defaultSaveScope(runtime) };
-	const tracker = runtime.getHealthTracker();
-	let lastPickedId: string | undefined;
-
-	for (;;) {
-		const config = runtime.getLoadedConfig().config;
-		const { text, snapshots } = buildHealthReport(ctx, runtime);
-		const degraded = snapshots.filter((s) => s.status !== "healthy");
-
-		// 顶部固定 6 个管理项 + 下方固定列出全部模型，重置后列表长度与位置保持稳定
-		const items: MenuPanelItem[] = [
-			{
-				value: "__reset_all__",
-				label: "重置全部模型健康状态",
-				valueBadge: degraded.length > 0 ? `${degraded.length} 个异常` : "全部健康",
-				valueTone: degraded.length > 0 ? "warning" : "success",
-				hint: degraded.length > 0 ? "Enter 清空所有冷却与失败计数" : "当前所有候选模型均健康",
-			},
-			{
-				value: "__toggle_health__",
-				label: "健康冷却追踪",
-				valueBadge: boolText(config.health.enabled),
-				valueTone: boolTone(config.health.enabled),
-				hint: "记录限流、超时等上游故障并执行指数退避冷却",
-			},
-			{
-				value: "__toggle_failover__",
-				label: "故障自动转移",
-				valueBadge: boolText(config.health.autoFailover),
-				valueTone: boolTone(config.health.autoFailover),
-				hint: "可重试故障时自动切换至下一个健康备用模型",
-			},
-			{
-				value: "__cooldown__",
-				label: "基础冷却时长",
-				valueBadge: `${config.health.cooldownSeconds}s`,
-				valueTone: "text",
-				hint: "首次故障冷却初始时长（5~3600 秒）",
-			},
-			{
-				value: "__max_cooldown__",
-				label: "最大冷却时长",
-				valueBadge: `${config.health.maxCooldownSeconds}s`,
-				valueTone: "text",
-				hint: `指数退避冷却上限（${config.health.cooldownSeconds}~86400 秒）`,
-			},
-			{
-				value: "__scope__",
-				label: "保存位置",
-				valueBadge: scopeLabel(activeScopeRef.value),
-				valueTone: "accent",
-				hint: activeScopeRef.value === "project" ? "写入 .pi/fusion-router.json" : "写入 ~/.pi/agent/fusion-router.json",
-			},
-			...snapshots.map((s): MenuPanelItem => {
-				const badgeText =
-					s.status === "healthy"
-						? "健康"
-						: s.status === "cooldown"
-							? `冷却 ${formatDurationSeconds(s.remainingCooldownMs)}`
-							: `待恢复 (${s.consecutiveFailures})`;
-				const badgeTone: DetailTone = s.status === "healthy" ? "success" : "warning";
-				const detailPart =
-					s.status === "healthy"
-						? "运行健康"
-						: `连续失败 ${s.consecutiveFailures} 次${s.lastSummary ? ` · ${s.lastSummary}` : ""}（Enter 重置）`;
-				return {
-					value: `reset:${s.key}`,
-					label: s.key,
-					valueBadge: badgeText,
-					valueTone: badgeTone,
-					hint: detailPart,
-					hintTone: s.status === "healthy" ? undefined : "warning",
-				};
-			}),
-		];
-
-		const picked = await selectMenuPanel(ctx, {
-			title: "模型健康与冷却管理",
-			headerBadge: buildHeaderBadge(config, activeScopeRef.value),
-			details: text,
-			items,
-			initialValue: lastPickedId,
-			listRows: 10,
-		});
-		if (!picked) return;
-		lastPickedId = picked;
-
-		if (picked === "__scope__") {
-			activeScopeRef.value = activeScopeRef.value === "project" ? "global" : "project";
-			continue;
-		}
-		if (picked === "__reset_all__") {
-			tracker.reset();
-			sendCommandOutput(ctx, "已重置全部模型健康状态。");
-			continue;
-		}
-		if (picked === "__toggle_health__") {
-			const nextEnabled = !config.health.enabled;
-			applyConfigPatch(
-				ctx,
-				runtime,
-				{ health: { enabled: nextEnabled } },
-				(_cfg, savedPath) => `已${nextEnabled ? "开启" : "关闭"}健康冷却追踪（已保存至 ${savedPath}）`,
-				activeScopeRef.value,
-			);
-			continue;
-		}
-		if (picked === "__toggle_failover__") {
-			const nextAuto = !config.health.autoFailover;
-			applyConfigPatch(
-				ctx,
-				runtime,
-				{ health: { autoFailover: nextAuto } },
-				(_cfg, savedPath) => `已${nextAuto ? "开启" : "关闭"}故障自动转移（已保存至 ${savedPath}）`,
-				activeScopeRef.value,
-			);
-			continue;
-		}
-		if (picked === "__cooldown__") {
-			await promptCooldownSeconds(ctx, runtime, activeScopeRef.value);
-			continue;
-		}
-		if (picked === "__max_cooldown__") {
-			await promptMaxCooldownSeconds(ctx, runtime, activeScopeRef.value);
-			continue;
-		}
-		if (picked.startsWith("reset:")) {
-			const key = picked.slice(6);
-			tracker.reset(key);
-			sendCommandOutput(ctx, `已重置模型健康状态: ${key}`);
-		}
-	}
 }
 
 async function handleHealth(ctx: ExtensionCommandContext, runtime: FusionCommandRuntime, restArgs: string): Promise<void> {
@@ -1460,7 +1321,7 @@ async function handleHealth(ctx: ExtensionCommandContext, runtime: FusionCommand
 
 	if (sub === "manage") {
 		if (ctx.hasUI) {
-			await openHealthManager(ctx, runtime);
+			await openFusionHub(ctx, runtime, { initialTab: "health" });
 		} else {
 			sendCommandOutput(ctx, buildHealthReport(ctx, runtime).text);
 		}
@@ -1565,43 +1426,41 @@ async function handleTest(ctx: ExtensionCommandContext, runtime: FusionCommandRu
 	sendCommandOutput(ctx, result.text, result.level);
 }
 
-// ───────────────────────── /fusion 横向 4 分区双栏路由控制中心 ─────────────────────────
+// ───────────────────────── /fusion 控制中心（5 分区固定列表） ─────────────────────────
 
-async function openSettingsFromRuntime(
-	ctx: ExtensionCommandContext,
-	runtime: FusionCommandRuntime,
-	scopeRef?: ScopeRef,
-): Promise<void> {
-	const activeScopeRef: ScopeRef = scopeRef ?? { value: defaultSaveScope(runtime) };
-	await openFusionSettingsPanel(ctx, {
-		getConfig: () => runtime.getLoadedConfig().config,
-		getAvailableClassifiers: async () => {
-			const chain = await resolveClassifierChain(
-				ctx.modelRegistry,
-				runtime.getLoadedConfig().config.classifier,
-			);
-			return chain.map((c) => c.key);
-		},
-		getSaveScope: () => activeScopeRef.value,
-		onScopeChange: (nextScope) => {
-			activeScopeRef.value = nextScope;
-		},
-		getLastState: () => runtime.getLastState(),
-		onApplyPatch: (patch, scope) => runtime.updateAndSaveConfig(patch, scope).config,
-	});
+type HubTabId = "overview" | "policy" | "models" | "decision" | "health";
+
+interface ProbeResult {
+	/** 探测目标模型键；未检测到模型时为 undefined */
+	key: string | undefined;
+	ok: boolean;
+	text: string;
 }
 
 /**
- * 打开 /fusion 单栏固定高度横向分区路由控制中心：
- * 分为「概览与诊断」「路由策略」「模型与分类器」「健康与测试」4 个标签页，
- * 采用全宽三列固定列表（名称 + 固定槽位状态值 + 精简摘要），无多余右侧概览板块。
+ * 打开 /fusion 控制中心：分为「概览」「策略」「模型」「决策」「健康」5 个标签页，
+ * 采用全宽三列固定列表（名称 + 固定槽位状态值 + 精简说明）。
  */
-async function openFusionHub(ctx: ExtensionCommandContext, runtime: FusionCommandRuntime): Promise<void> {
+async function openFusionHub(
+	ctx: ExtensionCommandContext,
+	runtime: FusionCommandRuntime,
+	options?: { initialTab?: HubTabId },
+): Promise<void> {
 	const scopeRef: ScopeRef = { value: defaultSaveScope(runtime) };
+	const piClassifierHints = readPiClassifierEndpointHints();
 	let cachedClassifiers: DiscoveredClassifier[] = [];
 	let lastTestResult: DryRunTestResult | undefined;
+	let lastProbe: ProbeResult | undefined;
 
 	const refreshClassifiers = async (): Promise<void> => {
+		// 端点注册变更后先刷新模型注册表，避免读到旧的可用状态
+		if (typeof ctx.modelRegistry.refresh === "function") {
+			try {
+				await ctx.modelRegistry.refresh({ allowNetwork: false });
+			} catch {
+				// 刷新失败时沿用当前注册表
+			}
+		}
 		cachedClassifiers = await resolveClassifierChain(
 			ctx.modelRegistry,
 			runtime.getLoadedConfig().config.classifier,
@@ -1609,684 +1468,691 @@ async function openFusionHub(ctx: ExtensionCommandContext, runtime: FusionComman
 	};
 	await refreshClassifiers();
 
-	const runPromptDryTest = async (): Promise<void> => {
-		const rawPrompt = await ctx.ui.input("输入干跑测试任务描述（直接回车使用默认示例）", DEFAULT_TEST_PROMPT);
-		if (rawPrompt === undefined) return;
-		const res = await executeDryRunTest(ctx, runtime, rawPrompt);
-		lastTestResult = res;
-		sendCommandOutput(ctx, res.text, res.level);
+	/** 面板内保存配置：成功时静默保存并由界面就地反馈，失败时提示错误。返回是否成功 */
+	const savePatch = async (patch: PartialFusionRouterConfig, after?: () => Promise<void> | void): Promise<boolean> => {
+		const saved = applyConfigPatch(ctx, runtime, patch, undefined, scopeRef.value);
+		if (!saved) return false;
+		if (after) await after();
+		return true;
 	};
 
-	await openTabbedSplitWorkspace(ctx, () => {
-		const loaded = runtime.getLoadedConfig();
-		const config = loaded.config;
-		const state = runtime.getLastState();
-		const healthTracker = runtime.getHealthTracker();
-		const pool = buildCandidatePool({
+	const runPromptDryTest = async (): Promise<void> => {
+		const rawPrompt = await ctx.ui.input("干跑测试任务描述", DEFAULT_TEST_PROMPT);
+		if (rawPrompt === undefined) return;
+		lastTestResult = await executeDryRunTest(ctx, runtime, rawPrompt);
+		sendCommandOutput(ctx, lastTestResult.text, lastTestResult.level);
+	};
+
+	/** 对指定决策模型发起一次最小请求，结果写入 lastProbe 并提示 */
+	const runProbe = async (entry: DiscoveredClassifier | undefined): Promise<void> => {
+		if (!entry) {
+			lastProbe = { key: undefined, ok: false, text: "未检测到可用的决策模型" };
+			sendCommandOutput(ctx, lastProbe.text, "warning");
+			return;
+		}
+		const result = await probeClassifier({
 			modelRegistry: ctx.modelRegistry,
-			config,
-			healthTracker,
-			currentModelKey: state?.selectedModel,
+			classifier: entry,
+			timeoutMs: runtime.getLoadedConfig().config.classifier.timeoutMs,
 		});
+		lastProbe = result.ok
+			? { key: entry.key, ok: true, text: `可用 · ${result.latencyMs}ms · ${shortModelLabel(entry.key)}` }
+			: { key: entry.key, ok: false, text: `不可用 · ${result.message ?? "请求失败"}` };
+		sendCommandOutput(ctx, `决策模型${lastProbe.text}`, result.ok ? "info" : "warning");
+	};
 
-		const statusLines = buildStatusLinesFromChain(ctx, runtime, cachedClassifiers).slice(1);
-		const rawExplainLines = buildExplainLines(state);
-		const explainLines = rawExplainLines.length > 1 ? rawExplainLines.slice(1) : rawExplainLines;
-		const healthReport = buildHealthReport(ctx, runtime);
-		const degradedSnapshots = healthReport.snapshots.filter((s) => s.status !== "healthy");
-		const coolingSnapshots = degradedSnapshots.filter((s) => s.status === "cooldown");
-		const coolingCount = coolingSnapshots.length;
-		const availableCount = pool.allResolved.length - coolingCount;
+	await openTabbedSplitWorkspace(
+		ctx,
+		() => {
+			const loaded = runtime.getLoadedConfig();
+			const config = loaded.config;
+			const state = runtime.getLastState();
+			const healthTracker = runtime.getHealthTracker();
+			const pool = buildCandidatePool({
+				modelRegistry: ctx.modelRegistry,
+				config,
+				healthTracker,
+				currentModelKey: state?.selectedModel,
+			});
 
-		const stateSummary = state ? `${shortModelLabel(state.selectedModel)} (${state.thinkingLevel})` : "待命";
-		const primaryClassifier = cachedClassifiers[0]?.key;
-		const classifierSummary = primaryClassifier ? shortModelLabel(primaryClassifier) : "未检测到";
-		const customTarget = resolveCustomClassifierTarget(config.classifier);
+			const rawExplainLines = buildExplainLines(state);
+			const explainLines = rawExplainLines.length > 1 ? rawExplainLines.slice(1) : rawExplainLines;
+			const degradedSnapshots = healthTracker
+				.listSnapshots(pool.allResolved.map((c) => c.key), config.health)
+				.filter((s) => s.status !== "healthy");
+			const coolingSnapshots = degradedSnapshots.filter((s) => s.status === "cooldown");
+			const coolingCount = coolingSnapshots.length;
+			const availableCount = pool.allResolved.length - coolingCount;
 
-		// 顶栏固定单行关键指标（永不折行）
-		const summarySegments: SummarySegment[] = [
-			{ label: "路由", value: stateSummary, tone: state ? "accent" : "muted" },
-			{ label: "分类器", value: classifierSummary, tone: primaryClassifier ? "text" : "warning" },
-			{
-				label: "候选池",
-				value: coolingCount > 0 ? `${availableCount}/${pool.allResolved.length} (冷却 ${coolingCount})` : `${availableCount}/${pool.allResolved.length} 可用`,
-				tone: coolingCount > 0 ? "warning" : "success",
-			},
-		];
+			const stateSummary = state ? `${shortModelLabel(state.selectedModel)} · ${state.thinkingLevel}` : "待命";
+			const primaryClassifier = cachedClassifiers[0]?.key;
+			const classifierSummary = primaryClassifier ? shortModelLabel(primaryClassifier) : "未检测到";
+			const customTarget = resolveCustomClassifierTarget(config.classifier);
 
-		const errCount = config.redecision.redecideOnConsecutiveToolErrors;
-		const reviewSteps = config.redecision.periodicReviewSteps;
-		const errValues = Array.from(new Set(["0", "1", "2", "3", "4", "5", String(errCount)]));
-		const stepValues = Array.from(new Set(["0", "4", "8", "12", "16", "24", String(reviewSteps)]));
-
-		const explainHint = state
-			? `${shortModelLabel(state.selectedModel)} (${state.thinkingLevel}) · ${state.lastDecision.reason}`
-			: "尚无决策记录（Enter 发起干跑测试）";
-
-		// ── 分区 1：概览与诊断（固定 5 项）──
-		const overviewItems: WorkspaceItem[] = [
-			{
-				id: "enabled",
-				label: "路由器总开关",
-				value: boolText(config.enabled),
-				valueTone: boolTone(config.enabled),
-				hint: config.enabled
-					? `虚拟模型 ${config.virtualModel.provider}/${config.virtualModel.id} 已启用`
-					: "关闭后跳过分类器，始终派发默认回退模型",
-				allowSpace: true,
-				onActivate: () => {
-					const next = !config.enabled;
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ enabled: next },
-						(_cfg, savedPath) => `已${next ? "启用" : "停用"} Pi-Fusion 动态路由（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
+			// 顶栏固定单行关键指标（永不折行）
+			const summarySegments: SummarySegment[] = [
+				{ label: "当前", value: stateSummary, tone: state ? "accent" : "muted" },
+				{ label: "决策", value: classifierSummary, tone: primaryClassifier ? "text" : "warning" },
+				{
+					label: "候选",
+					value: coolingCount > 0
+						? `${availableCount}/${pool.allResolved.length} · 冷却 ${coolingCount}`
+						: `${availableCount}/${pool.allResolved.length}`,
+					tone: coolingCount > 0 ? "warning" : "success",
 				},
-			},
-			{
-				id: "mode",
-				label: "运行模式",
-				value: config.mode,
-				valueTone: config.mode === "observe" ? "warning" : "success",
-				hint: "auto 按决策自动切换；observe 仅记录推荐并派发默认模型",
-				allowSpace: true,
-				onActivate: () => {
-					const nextMode: FusionRouterConfig["mode"] = config.mode === "auto" ? "observe" : "auto";
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ mode: nextMode },
-						(cfg, savedPath) => `已切换运行模式为 ${cfg.mode}（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
+			];
+
+			const errCount = config.redecision.redecideOnConsecutiveToolErrors;
+			const reviewSteps = config.redecision.periodicReviewSteps;
+			const errValues = Array.from(new Set(["0", "1", "2", "3", "4", "5", String(errCount)]));
+			const stepValues = Array.from(new Set(["0", "4", "8", "12", "16", "24", String(reviewSteps)]));
+
+			// ── 分区 1：概览 ──
+			const overviewItems: WorkspaceItem[] = [
+				{
+					id: "enabled",
+					label: "路由开关",
+					value: boolLabel(config.enabled),
+					valueTone: boolTone(config.enabled),
+					hint: config.enabled ? `入口 ${config.virtualModel.provider}/${config.virtualModel.id}` : "停用后固定用默认模型",
+					allowSpace: true,
+					onActivate: () => {
+						void savePatch({ enabled: !config.enabled });
+					},
 				},
-			},
-			{
-				id: "explain",
-				label: "最近一次决策详情",
-				value: state ? state.lastDecision.trigger : "暂无",
-				valueTone: state ? "text" : "dim",
-				hint: explainHint,
-				onActivate: async () => {
-					const testOpt = "执行干跑路由测试";
-					const backOpt = "返回控制中心";
-					const picked = await selectMenuPanel(ctx, {
-						title: "最近一次路由决策详情",
-						headerBadge: buildHeaderBadge(config, scopeRef.value),
-						details: explainLines.join("\n"),
-						infoLines: explainLines,
-						items: [
-							{ value: testOpt, label: testOpt, valueBadge: "运行 ›", valueTone: "accent", hint: "输入任务描述模拟选路" },
-							{ value: backOpt, label: backOpt, hint: "返回控制中心" },
-						],
-						listRows: 4,
-					});
-					if (picked === testOpt) {
+				{
+					id: "mode",
+					label: "运行模式",
+					value: modeLabel(config.mode),
+					valueTone: config.mode === "observe" ? "warning" : "success",
+					hint: config.mode === "observe" ? "只记录推荐，仍派发默认模型" : "按决策切换模型与思考强度",
+					allowSpace: true,
+					onActivate: () => {
+						void savePatch({ mode: config.mode === "auto" ? "observe" : "auto" });
+					},
+				},
+				{
+					id: "explain",
+					label: "最近决策",
+					value: state ? triggerLabel(state.lastDecision.trigger) : "暂无",
+					valueTone: state ? "text" : "dim",
+					hint: state ? previewText(state.lastDecision.reason) : "尚无决策记录",
+					onActivate: async () => {
+						await selectMenuPanel(ctx, {
+							title: "最近决策",
+							headerBadge: buildHeaderBadge(config, scopeRef.value),
+							details: explainLines.join("\n"),
+							infoLines: explainLines,
+							items: [{ value: "back", label: "返回" }],
+						});
+					},
+				},
+				{
+					id: "dryRunTest",
+					label: "干跑测试",
+					value: "运行 ›",
+					valueTone: "accent",
+					hint: lastTestResult ? lastTestResult.summaryLine : "输入任务试一次选路",
+					hintTone: lastTestResult ? (lastTestResult.level === "warning" ? "warning" : "success") : undefined,
+					onActivate: async () => {
 						await runPromptDryTest();
-					}
+					},
 				},
-			},
-			{
-				id: "reload",
-				label: "重新加载配置文件",
-				value: loaded.projectExists ? "全局+项目" : "全局",
-				valueTone: "muted",
-				hint: loaded.projectExists ? "已加载全局与 .pi 项目配置（Enter 刷新）" : "仅加载全局配置（Enter 刷新）",
+				{
+					id: "reload",
+					label: "重载配置",
+					value: loaded.projectExists ? "全局+项目" : "全局",
+					valueTone: "muted",
+					hint: "重新读取配置文件",
+					onActivate: async () => {
+						reloadConfiguration(ctx, runtime);
+						await refreshClassifiers();
+					},
+				},
+				{
+					id: "saveScope",
+					label: "保存位置",
+					value: scopeLabel(scopeRef.value),
+					valueTone: "accent",
+					hint: compactPath(scopeRef.value === "project" ? loaded.projectPath : loaded.globalPath),
+					allowSpace: true,
+					onActivate: () => {
+						scopeRef.value = scopeRef.value === "project" ? "global" : "project";
+					},
+				},
+			];
+
+			// ── 分区 2：策略 ──
+			const makePolicyItem = (params: {
+				id: string;
+				label: string;
+				value: string;
+				valueTone?: DetailTone;
+				hint: string;
+				allowSpace?: boolean;
+				run: () => void | Promise<void>;
+			}): WorkspaceItem => ({
+				id: params.id,
+				label: params.label,
+				value: params.value,
+				valueTone: params.valueTone,
+				hint: params.hint,
+				allowSpace: params.allowSpace ?? true,
 				onActivate: async () => {
-					reloadConfiguration(ctx, runtime);
-					await refreshClassifiers();
+					await params.run();
 				},
-			},
-			{
-				id: "saveScope",
-				label: "配置保存位置",
-				value: scopeLabel(scopeRef.value),
-				valueTone: "accent",
-				hint: scopeRef.value === "project" ? "写入 .pi/fusion-router.json（仅变更字段）" : "写入 ~/.pi/agent/fusion-router.json（仅变更字段）",
-				allowSpace: true,
-				onActivate: () => {
-					scopeRef.value = scopeRef.value === "project" ? "global" : "project";
-				},
-			},
-		];
+			});
 
-		// ── 分区 2：路由策略（固定 9 项）──
-		const makePolicyItem = (params: {
-			id: string;
-			label: string;
-			value: string;
-			valueTone?: DetailTone;
-			hint: string;
-			allowSpace?: boolean;
-			run: () => void | Promise<void>;
-		}): WorkspaceItem => ({
-			id: params.id,
-			label: params.label,
-			value: params.value,
-			valueTone: params.valueTone,
-			hint: params.hint,
-			allowSpace: params.allowSpace ?? true,
-			onActivate: async () => {
-				await params.run();
-			},
-		});
+			const policyItems: WorkspaceItem[] = [
+				makePolicyItem({
+					id: "thinkingMode",
+					label: "思考强度",
+					value: thinkingModeLabel(config.thinkingMode),
+					valueTone: "text",
+					hint: "分类器 · 透传 · 画像默认",
+					run: () => {
+						void savePatch({
+							thinkingMode: cycleString(config.thinkingMode, ["auto", "passthrough", "profile-default"] as const),
+						});
+					},
+				}),
+				makePolicyItem({
+					id: "stickyDuringToolLoop",
+					label: "工具循环保持",
+					value: boolLabel(config.redecision.stickyDuringToolLoop),
+					valueTone: boolTone(config.redecision.stickyDuringToolLoop),
+					hint: "工具调用期间不换模型",
+					run: () => {
+						void savePatch({ redecision: { stickyDuringToolLoop: !config.redecision.stickyDuringToolLoop } });
+					},
+				}),
+				makePolicyItem({
+					id: "redecideOnTaskShift",
+					label: "新消息重决策",
+					value: boolLabel(config.redecision.redecideOnTaskShift),
+					valueTone: boolTone(config.redecision.redecideOnTaskShift),
+					hint: "每条新消息重新选路",
+					run: () => {
+						void savePatch({ redecision: { redecideOnTaskShift: !config.redecision.redecideOnTaskShift } });
+					},
+				}),
+				makePolicyItem({
+					id: "protectThinkingSignature",
+					label: "思考签名保护",
+					value: boolLabel(config.redecision.protectThinkingSignature),
+					valueTone: boolTone(config.redecision.protectThinkingSignature),
+					hint: "有思考块时暂停周期复查",
+					run: () => {
+						void savePatch({ redecision: { protectThinkingSignature: !config.redecision.protectThinkingSignature } });
+					},
+				}),
+				makePolicyItem({
+					id: "redecideOnConsecutiveToolErrors",
+					label: "报错重选阈值",
+					value: errCount > 0 ? `${errCount} 次` : "关闭",
+					valueTone: errCount > 0 ? "text" : "dim",
+					hint: "连续报错达到后重新选路",
+					run: () => {
+						void savePatch({
+							redecision: { redecideOnConsecutiveToolErrors: Number(cycleString(String(errCount), errValues)) },
+						});
+					},
+				}),
+				makePolicyItem({
+					id: "periodicReviewSteps",
+					label: "周期复查",
+					value: reviewSteps > 0 ? `${reviewSteps} 步` : "关闭",
+					valueTone: reviewSteps > 0 ? "text" : "dim",
+					hint: "每隔多少步重新评估",
+					run: () => {
+						void savePatch({
+							redecision: { periodicReviewSteps: Number(cycleString(String(reviewSteps), stepValues)) },
+						});
+					},
+				}),
+				makePolicyItem({
+					id: "minSwitchBenefitConfidence",
+					label: "切换置信度",
+					value: String(config.redecision.minSwitchBenefitConfidence),
+					valueTone: "text",
+					allowSpace: false,
+					hint: "达到才换模型（0~1）",
+					run: async () => {
+						const raw = await ctx.ui.input("切换置信度（0~1）", String(config.redecision.minSwitchBenefitConfidence));
+						if (raw === undefined || !raw.trim()) return;
+						const num = Number(raw.trim());
+						if (!Number.isFinite(num) || num < 0 || num > 1) {
+							sendCommandOutput(ctx, "切换置信度必须是 0~1 之间的数值。", "warning");
+							return;
+						}
+						await savePatch({ redecision: { minSwitchBenefitConfidence: num } });
+					},
+				}),
+				makePolicyItem({
+					id: "preferences",
+					label: "路由偏好",
+					value: config.preferences ? "已设置" : "未设置",
+					valueTone: config.preferences ? "success" : "dim",
+					allowSpace: false,
+					hint: config.preferences ? previewText(config.preferences) : "告诉决策模型你的偏好",
+					run: async () => {
+						const edited = await ctx.ui.editor("路由偏好（留空保存表示清空）", config.preferences);
+						if (edited === undefined) return;
+						await savePatch({ preferences: edited.trim() });
+					},
+				}),
+			];
 
-		const policyItems: WorkspaceItem[] = [
-			makePolicyItem({
-				id: "thinkingMode",
-				label: "思考强度模式",
-				value: config.thinkingMode,
-				valueTone: "text",
-				hint: "auto 分类器 · passthrough 透传 · profile-default 默认",
-				run: () => {
-					const next = cycleString(config.thinkingMode, ["auto", "passthrough", "profile-default"] as const);
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ thinkingMode: next },
-						(_cfg, savedPath) => `已将思考强度模式设置为 ${next}（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
+			// ── 分区 3：模型 ──
+			const { entries: managedEntries, discovered: modelsDiscovered } = listManagedModels(ctx, config);
+			const duplicatedIds = new Set(
+				managedEntries.map((e) => e.profile.id).filter((id) => managedEntries.filter((e) => e.profile.id === id).length > 1),
+			);
+
+			const modelItems: WorkspaceItem[] = [
+				{
+					id: "defaultModel",
+					label: "默认回退模型",
+					value: config.defaultModel ? shortModelLabel(config.defaultModel) : "按优先级",
+					valueTone: config.defaultModel ? "accent" : "dim",
+					hint: config.defaultModel
+						? `${parseModelKey(config.defaultModel)?.provider ?? ""} · 决策不可用时使用`
+						: "决策不可用时用优先级最高者",
+					onActivate: async () => {
+						await promptSelectDefaultModel(ctx, runtime, scopeRef.value);
+					},
 				},
-			}),
-			makePolicyItem({
-				id: "stickyDuringToolLoop",
-				label: "工具循环粘性保持",
-				value: boolText(config.redecision.stickyDuringToolLoop),
-				valueTone: boolTone(config.redecision.stickyDuringToolLoop),
-				hint: "工具调用返回后优先保持当前模型，保护上下文缓存",
-				run: () => {
-					const next = !config.redecision.stickyDuringToolLoop;
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ redecision: { stickyDuringToolLoop: next } },
-						(_cfg, savedPath) => `已${next ? "开启" : "关闭"}工具循环粘性保持（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
-				},
-			}),
-			makePolicyItem({
-				id: "redecideOnTaskShift",
-				label: "新消息重新决策",
-				value: boolText(config.redecision.redecideOnTaskShift),
-				valueTone: boolTone(config.redecision.redecideOnTaskShift),
-				hint: "收到新用户消息时重新评估模型；关闭后整段会话沿用当前模型",
-				run: () => {
-					const next = !config.redecision.redecideOnTaskShift;
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ redecision: { redecideOnTaskShift: next } },
-						(_cfg, savedPath) => `已${next ? "开启" : "关闭"}新消息重新决策（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
-				},
-			}),
-			makePolicyItem({
-				id: "protectThinkingSignature",
-				label: "思考签名保护",
-				value: boolText(config.redecision.protectThinkingSignature),
-				valueTone: boolTone(config.redecision.protectThinkingSignature),
-				hint: "本轮已有思考块时锁定周期复查，防止跨模型丢失推理签名",
-				run: () => {
-					const next = !config.redecision.protectThinkingSignature;
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ redecision: { protectThinkingSignature: next } },
-						(_cfg, savedPath) => `已${next ? "开启" : "关闭"}思考签名保护（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
-				},
-			}),
-			makePolicyItem({
-				id: "redecideOnConsecutiveToolErrors",
-				label: "连续工具报错阈值",
-				value: errCount > 0 ? `${errCount} 次` : "关闭",
-				valueTone: errCount > 0 ? "text" : "dim",
-				hint: "连续报错达阈值后重新选路或升级模型（0 关 · 1~5）",
-				run: () => {
-					const next = Number(cycleString(String(errCount), errValues));
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ redecision: { redecideOnConsecutiveToolErrors: next } },
-						(_cfg, savedPath) => `已将连续工具报错阈值设置为 ${next}（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
-				},
-			}),
-			makePolicyItem({
-				id: "periodicReviewSteps",
-				label: "周期复查步数",
-				value: reviewSteps > 0 ? `${reviewSteps} 步` : "关闭",
-				valueTone: reviewSteps > 0 ? "text" : "dim",
-				hint: "连续工具执行每满步数复查一次模型（0 关 · 4~24）",
-				run: () => {
-					const next = Number(cycleString(String(reviewSteps), stepValues));
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ redecision: { periodicReviewSteps: next } },
-						(_cfg, savedPath) => `已将周期复查步数设置为 ${next}（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
-				},
-			}),
-			makePolicyItem({
-				id: "minSwitchBenefitConfidence",
-				label: "切换收益最低置信度",
-				value: String(config.redecision.minSwitchBenefitConfidence),
-				valueTone: "text",
-				allowSpace: false,
-				hint: "已有健康模型时达到该置信度才执行切换（0~1）",
-				run: async () => {
-					const raw = await ctx.ui.input(
-						"切换收益最低置信度（0~1）",
-						String(config.redecision.minSwitchBenefitConfidence),
-					);
-					if (raw === undefined || !raw.trim()) return;
-					const num = Number(raw.trim());
-					if (!Number.isFinite(num) || num < 0 || num > 1) {
-						sendCommandOutput(ctx, "切换收益最低置信度必须是 0~1 之间的数值。", "warning");
-						return;
-					}
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ redecision: { minSwitchBenefitConfidence: num } },
-						(_cfg, savedPath) => `已将切换收益最低置信度设置为 ${num}（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
-				},
-			}),
-			makePolicyItem({
-				id: "preferences",
-				label: "编辑路由偏好说明",
-				value: config.preferences ? "已设置" : "未设置",
-				valueTone: config.preferences ? "success" : "dim",
-				allowSpace: false,
-				hint: config.preferences ? config.preferences.replace(/\s+/g, " ") : "附加给分类器的自然语言选路偏好说明",
-				run: async () => {
-					const edited = await ctx.ui.editor("路由偏好说明（留空保存表示清空）", config.preferences);
-					if (edited === undefined) return;
-					const nextPref = edited.trim();
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ preferences: nextPref },
-						(_cfg, savedPath) =>
-							nextPref
-								? `已更新路由偏好说明（已保存至 ${savedPath}）`
-								: `已清空路由偏好说明（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
-				},
-			}),
-			makePolicyItem({
-				id: "fallbackChain",
-				label: "编辑备用模型回退链",
-				value: config.fallbackChain.length > 0 ? `${config.fallbackChain.length} 个` : "未设置",
-				valueTone: config.fallbackChain.length > 0 ? "success" : "dim",
-				allowSpace: false,
-				hint:
-					config.fallbackChain.length > 0
+				{
+					id: "fallbackChain",
+					label: "备用回退链",
+					value: config.fallbackChain.length > 0 ? `${config.fallbackChain.length} 个` : "未设置",
+					valueTone: config.fallbackChain.length > 0 ? "success" : "dim",
+					hint: config.fallbackChain.length > 0
 						? config.fallbackChain.map(shortModelLabel).join(" → ")
-						: "分类器不可用或默认模型冷却时的备用物理模型顺序",
-				run: async () => {
-					const raw = await ctx.ui.input(
-						"备用模型回退链（多个 provider/model 用逗号或空格分隔，留空表示清空）",
-						config.fallbackChain.join(", "),
-					);
-					if (raw === undefined) return;
-					const items = raw
-						.split(/[,\s]+/)
-						.map((s) => s.trim())
-						.filter(Boolean);
-					const invalid = items.find((item) => !parseModelKey(item));
-					if (invalid) {
-						sendCommandOutput(ctx, `模型标识格式无效（应为 provider/model）：${invalid}`, "warning");
-						return;
-					}
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ fallbackChain: items },
-						(_cfg, savedPath) =>
-							items.length > 0
-								? `已更新备用模型回退链（共 ${items.length} 个，已保存至 ${savedPath}）`
-								: `已清空备用模型回退链（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
+						: "决策不可用时的模型顺序",
+					onActivate: async () => {
+						const raw = await ctx.ui.input(
+							"备用回退链（多个 provider/model 用逗号或空格分隔，留空表示清空）",
+							config.fallbackChain.join(", "),
+						);
+						if (raw === undefined) return;
+						const items = raw
+							.split(/[,\s]+/)
+							.map((s) => s.trim())
+							.filter(Boolean);
+						const invalid = items.find((item) => !parseModelKey(item));
+						if (invalid) {
+							sendCommandOutput(ctx, `模型标识格式无效（应为 provider/model）：${invalid}`, "warning");
+							return;
+						}
+						await savePatch({ fallbackChain: items });
+					},
 				},
-			}),
-		];
+				{
+					id: "importModels",
+					label: "导入已认证模型",
+					value: "导入 ›",
+					valueTone: "muted",
+					hint: modelsDiscovered ? `自动发现的 ${managedEntries.length} 个写入配置` : "同步已认证模型到配置",
+					onActivate: () => {
+						importModels(ctx, runtime, scopeRef.value, { silent: true });
+					},
+				},
+				...managedEntries.map((entry): WorkspaceItem => {
+					const badge = getModelStatusBadge(entry, config, healthTracker);
+					return {
+						id: `model:${entry.key}`,
+						label: duplicatedIds.has(entry.profile.id) ? entry.key : entry.profile.id,
+						value: badge.text,
+						valueTone: badge.tone,
+						hint: `${entry.profile.provider} · P${entry.profile.priority} · ${costTierLabel(entry.profile.costTier)}`,
+						allowSpace: true,
+						onActivate: async (spacePressed) => {
+							if (!spacePressed) {
+								await editManagedModel(ctx, runtime, entry.key, scopeRef.value);
+								return;
+							}
+							setModelEnabled(ctx, runtime, entry.key, !entry.profile.enabled, scopeRef.value, { silent: true });
+						},
+					};
+				}),
+			];
 
-		// ── 分区 3：模型与分类器（固定 7 项）──
-		const poolPreview = pool.allResolved
-			.slice(0, 3)
-			.map((c) => shortModelLabel(c.key))
-			.join(", ");
-		const poolHint = poolPreview
-			? `${poolPreview}${pool.allResolved.length > 3 ? ` 等 ${pool.allResolved.length} 个` : ""}`
-			: "当前无可用物理模型";
+			// ── 分区 4：决策 ──
+			const customInChain = cachedClassifiers.find((c) => c.source === "custom");
+			const customIsPrimary = customInChain !== undefined && cachedClassifiers[0]?.source === "custom";
+			// 已显式指定其他决策模型时，自定义端点不进入分类器链
+			const customSkipped = customTarget !== undefined
+				&& config.classifier.provider !== "auto"
+				&& config.classifier.provider !== "custom"
+				&& config.classifier.provider !== customTarget.providerId;
+			const keyEnv = resolveClassifierApiKeyEnv(config.classifier.customEndpoint ?? {});
+			const endpointLabel = customTarget?.api === "cloudflare-workers-ai-system-one" || customTarget?.api === "openai-decisions"
+				? "决策端点"
+				: "System One 端点";
+			const probeFor = (targetKey: string | undefined): ProbeResult | undefined =>
+				lastProbe && lastProbe.key === targetKey ? lastProbe : undefined;
 
-		const modelsAndClassifierItems: WorkspaceItem[] = [
-			{
-				id: "manageModels",
-				label: "管理候选物理模型池",
-				value: `${pool.allResolved.length} 个${pool.discoveredFromRegistry ? "(自动)" : ""}`,
-				valueTone: "text",
-				hint: poolHint,
-				onActivate: async () => {
-					await openModelsManager(ctx, runtime, scopeRef);
-				},
-			},
-			{
-				id: "importModels",
-				label: "导入已认证物理模型",
-				value: "导入 ›",
-				valueTone: "muted",
-				hint: pool.discoveredFromRegistry
-					? `将当前自动发现的模型写入${scopeLabel(scopeRef.value)}`
-					: `重新同步全部已认证物理模型至${scopeLabel(scopeRef.value)}`,
-				onActivate: () => {
-					importModels(ctx, runtime, scopeRef.value);
-				},
-			},
-			{
-				id: "defaultModel",
-				label: "默认回退模型",
-				value: config.defaultModel ? shortModelLabel(config.defaultModel) : "按优先级",
-				valueTone: config.defaultModel ? "accent" : "dim",
-				hint: config.defaultModel
-					? `完整标识: ${config.defaultModel}`
-					: "未指定时按最高优先级选取兜底模型",
-				onActivate: async () => {
-					await promptSelectDefaultModel(ctx, runtime, scopeRef.value);
-				},
-			},
-			{
-				id: "selectClassifier",
-				label: "专用决策分类器",
-				value: config.classifier.provider === "auto" ? "auto" : shortModelLabel(formatClassifierChoice(config)),
+			const decisionModelItem: WorkspaceItem = {
+				id: "decisionModel",
+				label: "决策模型",
+				value: config.classifier.provider === "auto" ? "自动" : shortModelLabel(formatClassifierChoice(config)),
 				valueTone: primaryClassifier ? "text" : "warning",
 				hint: primaryClassifier
-					? `当前生效: ${primaryClassifier}${cachedClassifiers.length > 1 ? ` (+${cachedClassifiers.length - 1} 备选)` : ""}`
-					: "未检测到已配置凭据的专用分类器",
+					? `生效 ${shortModelLabel(primaryClassifier)}${cachedClassifiers.length > 1 ? `，备选 ${cachedClassifiers.length - 1} 个` : ""}`
+					: "未检测到可用决策模型",
 				onActivate: async () => {
-					const current = formatClassifierChoice(config);
-					const choices = Array.from(new Set(["auto", ...cachedClassifiers.map((c) => c.key)]));
-					const labels = choices.map((c) => (c === current ? `${c}（当前）` : c));
-					const picked = await ctx.ui.select("选择专用决策分类器", labels);
-					if (!picked) return;
-					const chosen = choices[labels.indexOf(picked)];
-					if (!chosen || chosen === current) return;
-					const patch = classifierChoiceToPatch(chosen);
-					if (patch) {
-						applyConfigPatch(
-							ctx,
-							runtime,
-							patch,
-							(cfg, savedPath) =>
-								chosen === "auto"
-									? `已将决策分类器切换为 auto 自动发现（已保存至 ${savedPath}）`
-									: `已将决策分类器设置为 ${formatClassifierChoice(cfg)}（已保存至 ${savedPath}）`,
-							scopeRef.value,
-						);
-						await refreshClassifiers();
-					}
-				},
-			},
-			{
-				id: "customEndpoint",
-				label: "配置自定义决策端点",
-				value: customTarget ? "已配置" : "未配置",
-				valueTone: customTarget ? "success" : "dim",
-				hint: customTarget ? `${customTarget.baseUrl} (${customTarget.api})` : "配置兼容的自定义决策端点地址、协议与密钥变量",
-				onActivate: async () => {
-					await configureCustomEndpointInteractive(ctx, runtime, scopeRef.value);
+					await chooseDecisionModel(ctx, runtime, cachedClassifiers, scopeRef.value);
 					await refreshClassifiers();
 				},
-			},
-			{
-				id: "endpointActions",
-				label: "导入或清除分类器端点",
-				value: config.classifier.customEndpoint ? "导入/清除" : "导入 ›",
-				valueTone: "muted",
-				hint: config.classifier.customEndpoint ? "从全局 settings.json 导入或清除当前自定义端点" : "从 Pi 全局 settings.json 导入端点",
-				onActivate: async () => {
-					if (!config.classifier.customEndpoint) {
-						importClassifierEndpoint(ctx, runtime, scopeRef.value);
-						await refreshClassifiers();
-						return;
-					}
-					const impOpt = "从全局 settings.json 导入端点";
-					const clrOpt = "清除当前自定义决策端点";
-					const picked = await ctx.ui.select("分类器端点操作", [impOpt, clrOpt]);
-					if (picked === impOpt) {
-						importClassifierEndpoint(ctx, runtime, scopeRef.value);
-						await refreshClassifiers();
-					} else if (picked === clrOpt) {
-						clearCustomClassifierEndpoint(ctx, runtime, config, scopeRef.value);
-						await refreshClassifiers();
-					}
-				},
-			},
-			{
-				id: "classifierThresholds",
-				label: "分类器超时与最低置信度",
-				value: `${config.classifier.timeoutMs}ms / ${config.classifier.minConfidence}`,
+			};
+
+			const timeoutItem: WorkspaceItem = {
+				id: "timeout",
+				label: "超时",
+				value: `${config.classifier.timeoutMs}ms`,
 				valueTone: "text",
-				hint: "超时自动降级至备选分类器；低于置信度回退默认模型",
+				hint: "超时后换下一个决策模型",
 				onActivate: async () => {
-					const tOpt = `修改超时时间（当前：${config.classifier.timeoutMs}ms）`;
-					const cOpt = `修改最低置信度（当前：${config.classifier.minConfidence}）`;
-					const picked = await ctx.ui.select("修改分类器参数", [tOpt, cOpt]);
-					if (picked === tOpt) {
-						await promptClassifierTimeout(ctx, runtime, scopeRef.value);
-					} else if (picked === cOpt) {
-						await promptClassifierMinConfidence(ctx, runtime, scopeRef.value);
-					}
+					await promptClassifierTimeout(ctx, runtime, scopeRef.value, { silent: true });
 				},
-			},
-		];
+			};
 
-		// ── 分区 4：健康与测试（固定 8 项）──
-		const coolingSummary = coolingSnapshots
-			.map((s) => `${shortModelLabel(s.key)} (${formatDurationSeconds(s.remainingCooldownMs)})`)
-			.join(", ");
-
-		const healthAndTestItems: WorkspaceItem[] = [
-			{
-				id: "dryRunTest",
-				label: "执行干跑路由测试",
-				value: lastTestResult ? "重测 ›" : "运行 ›",
-				valueTone: "accent",
-				hint: lastTestResult
-					? lastTestResult.summaryLine
-					: "输入任务描述测试选路与思考强度适配（不产生对话消息）",
-				hintTone: lastTestResult ? (lastTestResult.level === "warning" ? "warning" : "success") : undefined,
-				onActivate: async () => {
-					await runPromptDryTest();
-				},
-			},
-			{
-				id: "resetHealth",
-				label: "重置模型健康冷却",
-				value: degradedSnapshots.length > 0 ? `${degradedSnapshots.length} 个异常` : "全部健康",
-				valueTone: degradedSnapshots.length > 0 ? "warning" : "success",
-				hint: coolingSummary ? `冷却中: ${coolingSummary}` : "所有候选模型运行健康，无冷却记录",
-				hintTone: coolingSummary ? "warning" : undefined,
-				onActivate: async () => {
-					if (degradedSnapshots.length === 0) {
-						healthTracker.reset();
-						sendCommandOutput(ctx, "已重置全部模型健康状态。");
-						return;
-					}
-					const allOpt = "重置全部模型健康状态";
-					const singleOpts = degradedSnapshots.map((s) =>
-						s.status === "cooldown"
-							? `重置模型健康状态：${s.key}（冷却 ${formatDurationSeconds(s.remainingCooldownMs)}）`
-							: `重置模型健康状态：${s.key}（历史失败 ${s.consecutiveFailures} 次）`,
-					);
-					const picked = await ctx.ui.select("选择要重置的模型", [...singleOpts, allOpt]);
-					if (!picked) return;
-					if (picked === allOpt) {
-						healthTracker.reset();
-						sendCommandOutput(ctx, "已重置全部模型健康状态。");
-						return;
-					}
-					const target = degradedSnapshots[singleOpts.indexOf(picked)];
-					if (target) {
-						healthTracker.reset(target.key);
-						sendCommandOutput(ctx, `已重置模型健康状态: ${target.key}`);
-					}
-				},
-			},
-			{
-				id: "healthEnabled",
-				label: "健康冷却追踪",
-				value: boolText(config.health.enabled),
-				valueTone: boolTone(config.health.enabled),
-				hint: "记录限流、超时等上游故障并执行指数退避冷却",
-				allowSpace: true,
-				onActivate: () => {
-					const next = !config.health.enabled;
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ health: { enabled: next } },
-						(_cfg, savedPath) => `已${next ? "开启" : "关闭"}健康冷却追踪（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
-				},
-			},
-			{
-				id: "autoFailover",
-				label: "故障自动转移",
-				value: boolText(config.health.autoFailover),
-				valueTone: boolTone(config.health.autoFailover),
-				hint: "遇到可重试上游故障时自动切换至下一个健康备用模型",
-				allowSpace: true,
-				onActivate: () => {
-					const next = !config.health.autoFailover;
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ health: { autoFailover: next } },
-						(_cfg, savedPath) => `已${next ? "开启" : "关闭"}故障自动转移（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
-				},
-			},
-			{
-				id: "cooldownRange",
-				label: "修改冷却时长范围",
-				value: `${config.health.cooldownSeconds}s~${config.health.maxCooldownSeconds}s`,
+			const minConfidenceItem: WorkspaceItem = {
+				id: "minConfidence",
+				label: "最低置信度",
+				value: String(config.classifier.minConfidence),
 				valueTone: "text",
-				hint: "连续故障按指数退避从基础冷却增长至上限时长",
+				hint: "低于该值回退默认模型",
 				onActivate: async () => {
-					const baseOpt = `修改基础冷却时长（当前：${config.health.cooldownSeconds}s）`;
-					const maxOpt = `修改最大冷却时长（当前：${config.health.maxCooldownSeconds}s）`;
-					const picked = await ctx.ui.select("修改冷却时长", [baseOpt, maxOpt]);
-					if (picked === baseOpt) {
-						await promptCooldownSeconds(ctx, runtime, scopeRef.value);
-					} else if (picked === maxOpt) {
-						await promptMaxCooldownSeconds(ctx, runtime, scopeRef.value);
-					}
+					await promptClassifierMinConfidence(ctx, runtime, scopeRef.value, { silent: true });
 				},
-			},
-			{
-				id: "showStatusBar",
-				label: "底部状态栏显示",
-				value: boolText(config.ui.showStatusBar),
-				valueTone: boolTone(config.ui.showStatusBar),
-				hint: "在 Pi 底部状态栏显示当前派发的物理模型与思考深度",
-				allowSpace: true,
-				onActivate: () => {
-					const next = !config.ui.showStatusBar;
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ ui: { showStatusBar: next } },
-						(_cfg, savedPath) => `已${next ? "开启" : "关闭"}底部状态栏显示（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
-				},
-			},
-			{
-				id: "notifyOnSwitch",
-				label: "切换模型通知",
-				value: boolText(config.ui.notifyOnSwitch),
-				valueTone: boolTone(config.ui.notifyOnSwitch),
-				hint: "动态路由切换到不同物理模型时弹出提示通知",
-				allowSpace: true,
-				onActivate: () => {
-					const next = !config.ui.notifyOnSwitch;
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ ui: { notifyOnSwitch: next } },
-						(_cfg, savedPath) => `已${next ? "开启" : "关闭"}切换模型通知（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
-				},
-			},
-			{
-				id: "notifyOnFailover",
-				label: "故障转移通知",
-				value: boolText(config.ui.notifyOnFailover),
-				valueTone: boolTone(config.ui.notifyOnFailover),
-				hint: "模型触发故障冷却并自动转移时弹出告警通知",
-				allowSpace: true,
-				onActivate: () => {
-					const next = !config.ui.notifyOnFailover;
-					applyConfigPatch(
-						ctx,
-						runtime,
-						{ ui: { notifyOnFailover: next } },
-						(_cfg, savedPath) => `已${next ? "开启" : "关闭"}故障转移通知（已保存至 ${savedPath}）`,
-						scopeRef.value,
-					);
-				},
-			},
-		];
+			};
 
-		return {
-			title: "Pi-Fusion 路由控制中心",
-			headerBadge: buildHeaderBadge(config, scopeRef.value),
-			summarySegments,
-			listRows: 10,
-			sections: [
+			const endpointItems: WorkspaceItem[] = customTarget
+				? [
+						{
+							id: "endpointBaseUrl",
+							label: "端点地址",
+							value: urlHost(customTarget.baseUrl),
+							valueTone: "text",
+							hint: customTarget.baseUrl,
+							onActivate: async () => {
+								await editSystemOneBaseUrl(ctx, runtime, scopeRef.value);
+								await refreshClassifiers();
+							},
+						},
+						{
+							id: "endpointModel",
+							label: "模型",
+							value: customTarget.modelId,
+							valueTone: "text",
+							hint: "端点使用的模型 ID",
+							onActivate: async () => {
+								await editSystemOneModel(ctx, runtime, scopeRef.value);
+								await refreshClassifiers();
+							},
+						},
+						{
+							id: "endpointApi",
+							label: "协议",
+							value: classifierApiLabel(customTarget.api),
+							valueTone: "text",
+							hint: "System One · Workers AI · OpenAI",
+							onActivate: async () => {
+								await editSystemOneApi(ctx, runtime, scopeRef.value);
+								await refreshClassifiers();
+							},
+						},
+						{
+							id: "endpointKeyEnv",
+							label: "密钥变量",
+							value: keyEnv.name,
+							valueTone: keyEnv.isSet ? "success" : "warning",
+							hint: keyEnv.isSet ? "已设置" : "未设置，需配置环境变量",
+							onActivate: async () => {
+								await editSystemOneApiKeyEnv(ctx, runtime, scopeRef.value);
+								await refreshClassifiers();
+							},
+						},
+						{
+							id: "endpointStatus",
+							label: "状态",
+							value: customIsPrimary ? "使用中" : customInChain ? "备选" : customSkipped ? "未启用" : "未生效",
+							valueTone: customIsPrimary ? "success" : customInChain ? "text" : "warning",
+							hint: probeFor(customInChain?.key)?.text
+								?? (customIsPrimary
+									? "Enter 测试连接"
+									: customInChain
+										? "排在首选模型之后"
+										: customSkipped
+											? "已指定其他决策模型"
+											: keyEnv.isSet
+												? "端点未通过可用性检查"
+												: "密钥变量未设置"),
+							hintTone: probeFor(customInChain?.key) ? (lastProbe?.ok ? "success" : "warning") : undefined,
+							onActivate: async () => {
+								await runProbe(customInChain);
+							},
+						},
+						{
+							id: "clearEndpoint",
+							label: "清除端点",
+							value: "清除 ›",
+							valueTone: "warning",
+							hint: "恢复自动发现",
+							onActivate: async () => {
+								clearCustomClassifierEndpoint(ctx, runtime, config, scopeRef.value, { silent: true });
+								await refreshClassifiers();
+							},
+						},
+					]
+				: [
+						{
+							id: "addEndpoint",
+							label: endpointLabel,
+							value: "未配置",
+							valueTone: "dim",
+							hint: "设置端点地址与模型",
+							onActivate: async () => {
+								await editSystemOneBaseUrl(ctx, runtime, scopeRef.value);
+								await refreshClassifiers();
+							},
+						},
+						...(piClassifierHints.baseUrl
+							? [
+									{
+										id: "importEndpoint",
+										label: "导入 pi-classifier",
+										value: "导入 ›",
+										valueTone: "muted",
+										hint: stripUrlProtocol(piClassifierHints.baseUrl),
+										onActivate: async () => {
+											importClassifierEndpoint(ctx, runtime, scopeRef.value, { silent: true });
+											await refreshClassifiers();
+										},
+									} satisfies WorkspaceItem,
+								]
+							: []),
+						{
+							id: "probe",
+							label: "连接测试",
+							value: "测试 ›",
+							valueTone: "accent",
+							hint: probeFor(cachedClassifiers[0]?.key)?.text ?? "验证当前决策模型可用",
+							hintTone: probeFor(cachedClassifiers[0]?.key) ? (lastProbe?.ok ? "success" : "warning") : undefined,
+							onActivate: async () => {
+								await runProbe(cachedClassifiers[0]);
+							},
+						},
+					];
+
+			const decisionItems: WorkspaceItem[] = [decisionModelItem, ...endpointItems, timeoutItem, minConfidenceItem];
+
+			// ── 分区 5：健康 ──
+			const coolingSummary = coolingSnapshots
+				.map((s) => `${shortModelLabel(s.key)} ${formatDurationSeconds(s.remainingCooldownMs)}`)
+				.join(", ");
+
+			const healthItems: WorkspaceItem[] = [
 				{
-					id: "overview",
-					title: "概览与诊断",
-					plainHeaderLines: statusLines,
-					items: overviewItems,
+					id: "resetHealth",
+					label: "重置冷却",
+					value: degradedSnapshots.length > 0 ? `${degradedSnapshots.length} 个异常` : "全部健康",
+					valueTone: degradedSnapshots.length > 0 ? "warning" : "success",
+					hint: coolingSummary || "无需处理",
+					hintTone: coolingSummary ? "warning" : undefined,
+					onActivate: async () => {
+						if (degradedSnapshots.length === 0) {
+							sendCommandOutput(ctx, "全部模型健康，无需重置。");
+							return;
+						}
+						const allChoice = "all";
+						const picked = await selectMenuPanel(ctx, {
+							title: "重置冷却",
+							headerBadge: buildHeaderBadge(config, scopeRef.value),
+							items: [
+								...degradedSnapshots.map((s) => ({
+									value: s.key,
+									label: shortModelLabel(s.key),
+									valueBadge: s.status === "cooldown"
+										? `冷却 ${formatDurationSeconds(s.remainingCooldownMs)}`
+										: `失败 ${s.consecutiveFailures} 次`,
+									valueTone: "warning" as DetailTone,
+									hint: s.lastSummary ?? "异常",
+									selectLabel: s.key,
+								})),
+								{
+									value: allChoice,
+									label: "重置全部",
+									valueBadge: `${degradedSnapshots.length} 个`,
+									valueTone: "warning" as DetailTone,
+									hint: "清空所有冷却与失败计数",
+								},
+							],
+						});
+						if (!picked) return;
+						if (picked === allChoice) {
+							healthTracker.reset();
+							sendCommandOutput(ctx, "已重置全部模型健康状态。");
+							return;
+						}
+						healthTracker.reset(picked);
+						sendCommandOutput(ctx, `已重置模型健康状态: ${picked}`);
+					},
 				},
 				{
-					id: "policy",
-					title: "路由策略",
-					items: policyItems,
+					id: "healthEnabled",
+					label: "健康追踪",
+					value: boolLabel(config.health.enabled),
+					valueTone: boolTone(config.health.enabled),
+					hint: "故障后冷却并指数退避",
+					allowSpace: true,
+					onActivate: () => {
+						void savePatch({ health: { enabled: !config.health.enabled } });
+					},
 				},
 				{
-					id: "models_classifier",
-					title: "模型与分类器",
-					items: modelsAndClassifierItems,
+					id: "autoFailover",
+					label: "故障转移",
+					value: boolLabel(config.health.autoFailover),
+					valueTone: boolTone(config.health.autoFailover),
+					hint: "故障时自动换模型",
+					allowSpace: true,
+					onActivate: () => {
+						void savePatch({ health: { autoFailover: !config.health.autoFailover } });
+					},
 				},
 				{
-					id: "health_test",
-					title: "健康与测试",
-					plainHeaderLines: healthReport.lines,
-					items: healthAndTestItems,
+					id: "cooldownRange",
+					label: "冷却时长",
+					value: `${config.health.cooldownSeconds}s~${config.health.maxCooldownSeconds}s`,
+					valueTone: "text",
+					hint: "基础到上限",
+					onActivate: async () => {
+						const baseChoice = "base";
+						const maxChoice = "max";
+						const picked = await selectMenuPanel(ctx, {
+							title: "冷却时长",
+							headerBadge: buildHeaderBadge(config, scopeRef.value),
+							items: [
+								{
+									value: baseChoice,
+									label: "基础",
+									valueBadge: `${config.health.cooldownSeconds}s`,
+									hint: "首次故障的冷却时长",
+								},
+								{
+									value: maxChoice,
+									label: "上限",
+									valueBadge: `${config.health.maxCooldownSeconds}s`,
+									hint: "连续故障的冷却上限",
+								},
+							],
+						});
+						if (picked === baseChoice) {
+							await promptCooldownSeconds(ctx, runtime, scopeRef.value, { silent: true });
+						} else if (picked === maxChoice) {
+							await promptMaxCooldownSeconds(ctx, runtime, scopeRef.value, { silent: true });
+						}
+					},
 				},
-			],
-		};
-	});
+				{
+					id: "showStatusBar",
+					label: "状态栏",
+					value: boolLabel(config.ui.showStatusBar),
+					valueTone: boolTone(config.ui.showStatusBar),
+					hint: "底部显示当前模型",
+					allowSpace: true,
+					onActivate: () => {
+						void savePatch({ ui: { showStatusBar: !config.ui.showStatusBar } });
+					},
+				},
+				{
+					id: "notifyOnSwitch",
+					label: "切换通知",
+					value: boolLabel(config.ui.notifyOnSwitch),
+					valueTone: boolTone(config.ui.notifyOnSwitch),
+					hint: "换模型时提示",
+					allowSpace: true,
+					onActivate: () => {
+						void savePatch({ ui: { notifyOnSwitch: !config.ui.notifyOnSwitch } });
+					},
+				},
+				{
+					id: "notifyOnFailover",
+					label: "转移通知",
+					value: boolLabel(config.ui.notifyOnFailover),
+					valueTone: boolTone(config.ui.notifyOnFailover),
+					hint: "故障转移时告警",
+					allowSpace: true,
+					onActivate: () => {
+						void savePatch({ ui: { notifyOnFailover: !config.ui.notifyOnFailover } });
+					},
+				},
+			];
+
+			return {
+				title: "Pi-Fusion",
+				headerBadge: buildHeaderBadge(config, scopeRef.value),
+				summarySegments,
+				valueColWidth: 22,
+				sections: [
+					{ id: "overview", title: "概览", items: overviewItems },
+					{ id: "policy", title: "策略", items: policyItems },
+					{
+						id: "models",
+						title: "模型",
+						items: modelItems,
+						footerHint: "←→ 切页 · ↑↓ 移动 · Space 启停 · Enter 编辑 · Esc 退出",
+					},
+					{ id: "decision", title: "决策", items: decisionItems },
+					{ id: "health", title: "健康", items: healthItems },
+				],
+			};
+		},
+		{ initialSectionId: options?.initialTab },
+	);
 }
 
 // ───────────────────────── 命令注册与补全 ─────────────────────────
@@ -2343,7 +2209,7 @@ export function registerFusionCommands(pi: ExtensionAPI, runtime: FusionCommandR
 			switch (sub) {
 				case "config":
 					if (ctx.hasUI) {
-						await openSettingsFromRuntime(ctx, runtime);
+						await openFusionHub(ctx, runtime, { initialTab: "policy" });
 					} else {
 						await handleStatus(ctx, runtime);
 					}
