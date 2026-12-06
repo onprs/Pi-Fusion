@@ -185,7 +185,6 @@ export async function routeRequest(
 		config,
 		healthTracker,
 		usedTokens,
-		currentModelKey,
 	});
 
 	if (pool.allResolved.length === 0) {

@@ -11,6 +11,7 @@ import {
 	mergeAndValidateConfig,
 	migrateLegacyConfig,
 	parseModelKey,
+	removeModelFromLayer,
 	saveConfigPatchToLayer,
 	saveFusionRouterConfig,
 } from "../src/config.ts";
@@ -220,5 +221,59 @@ describe("config 配置系统", () => {
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
+	});
+
+	it("按层删除候选模型条目：只改目标层，未定义时不写入，JSON 损坏时保留原文件", () => {
+		const root = makeTempDir("pi-fusion-remove-");
+		try {
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const globalPath = getGlobalConfigPath(agentDir);
+			const original = JSON.stringify({
+				preferences: "保留的偏好",
+				models: [
+					{ provider: "openai", id: "gpt-5", priority: 90 },
+					{ provider: "google", id: "gemini-2.5-flash" },
+				],
+			});
+			writeFileSync(globalPath, original, "utf8");
+
+			// 删除存在的条目：其余字段与其余模型保持不变
+			assert.equal(removeModelFromLayer("openai", "gpt-5", { scope: "global", agentDir }), true);
+			const afterRemove = JSON.parse(readFileSync(globalPath, "utf8")) as Record<string, unknown>;
+			assert.equal(afterRemove.preferences, "保留的偏好");
+			assert.deepEqual(afterRemove.models, [{ provider: "google", id: "gemini-2.5-flash" }]);
+
+			// 该层未定义该模型：返回 false 且不写入
+			const before = readFileSync(globalPath, "utf8");
+			assert.equal(removeModelFromLayer("openai", "gpt-5", { scope: "global", agentDir }), false);
+			assert.equal(readFileSync(globalPath, "utf8"), before);
+
+			// 删除最后一个条目时移除 models 字段
+			assert.equal(removeModelFromLayer("google", "gemini-2.5-flash", { scope: "global", agentDir }), true);
+			const emptied = JSON.parse(readFileSync(globalPath, "utf8")) as Record<string, unknown>;
+			assert.equal("models" in emptied, false);
+
+			// JSON 损坏时抛出错误并保留原文件
+			writeFileSync(globalPath, "{ invalid json", "utf8");
+			assert.throws(() => removeModelFromLayer("openai", "gpt-5", { scope: "global", agentDir }));
+			assert.equal(readFileSync(globalPath, "utf8"), "{ invalid json");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("候选模型数量不设上限：超过 32 个的条目完整保留", () => {
+		const models = Array.from({ length: 40 }, (_, i) => ({
+			provider: "openai",
+			id: `model-${i + 1}`,
+			priority: 50,
+			costTier: "balanced",
+			specialty: "general",
+		}));
+		const warnings: string[] = [];
+		const { config } = mergeAndValidateConfig(createDefaultConfig(), { models }, warnings);
+		assert.equal(config.models.length, 40);
+		assert.deepEqual(warnings, []);
 	});
 });

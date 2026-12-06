@@ -212,6 +212,7 @@ export interface CandidatePoolSnapshot {
 	allResolved: ResolvedCandidate[];
 	healthy: ResolvedCandidate[];
 	contextSafe: ResolvedCandidate[];
+	/** 参与每次决策的候选：全部健康且上下文安全的模型，不设上限 */
 	forDecision: ResolvedCandidate[];
 	excludedByHealth: string[];
 	excludedByContext: string[];

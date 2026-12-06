@@ -1,11 +1,7 @@
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import { type ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { modelKey, parseModelKey } from "./config.ts";
-import {
-	BUILTIN_FAMILY_HEURISTICS,
-	MAX_AUTO_DISCOVERED_CANDIDATES,
-	MAX_DECISION_CANDIDATES,
-} from "./constants.ts";
+import { BUILTIN_FAMILY_HEURISTICS } from "./constants.ts";
 import type { ModelHealthTracker } from "./health.ts";
 import type {
 	CandidateModelProfile,
@@ -59,13 +55,12 @@ export function isVirtualCatalogModel(model: Pick<Model<Api>, "api">): boolean {
 	return model.api === "pi-virtual";
 }
 
-/** 从 ModelRegistry 自动发现可用物理模型并生成默认候选池 */
+/** 从 ModelRegistry 自动发现全部可用物理模型并生成默认候选池（不设数量上限） */
 export function discoverCandidatesFromRegistry(
 	availablePhysicalModels: readonly Model<Api>[],
-	maxCount = MAX_AUTO_DISCOVERED_CANDIDATES,
 ): CandidateModelProfile[] {
 	const physicalOnly = availablePhysicalModels.filter((m) => !isVirtualCatalogModel(m));
-	const synthesized = physicalOnly.map((m): CandidateModelProfile => {
+	return physicalOnly.map((m): CandidateModelProfile => {
 		const inferred = inferFamilyProfile(m);
 		return {
 			provider: m.provider,
@@ -78,46 +73,6 @@ export function discoverCandidatesFromRegistry(
 			avoid: inferred.avoid,
 		};
 	});
-
-	if (synthesized.length <= maxCount) return synthesized;
-	return selectBalancedTopProfiles(synthesized, maxCount);
-}
-
-/** 从较多候选画像中按 costTier 多样性与优先级选取代表性子集 */
-function selectBalancedTopProfiles(profiles: CandidateModelProfile[], limit: number): CandidateModelProfile[] {
-	const byTier: Record<CostTier, CandidateModelProfile[]> = {
-		premium: [],
-		balanced: [],
-		budget: [],
-	};
-	for (const p of profiles) {
-		byTier[p.costTier].push(p);
-	}
-	for (const tier of ["premium", "balanced", "budget"] as const) {
-		byTier[tier].sort((a, b) => b.priority - a.priority);
-	}
-
-	const picked: CandidateModelProfile[] = [];
-	const seen = new Set<string>();
-	const tiers: CostTier[] = ["premium", "balanced", "budget"];
-
-	// 轮转从各个 costTier 中挑选高优先级模型，保证多档位代表性
-	let progressed = true;
-	while (picked.length < limit && progressed) {
-		progressed = false;
-		for (const tier of tiers) {
-			if (picked.length >= limit) break;
-			const next = byTier[tier].shift();
-			if (!next) continue;
-			progressed = true;
-			const key = modelKey(next.provider, next.id);
-			if (!seen.has(key)) {
-				seen.add(key);
-				picked.push(next);
-			}
-		}
-	}
-	return picked;
 }
 
 /** 从会话消息末尾估算已用上下文 Token 数 */
@@ -162,66 +117,14 @@ export function fitsContextWindow(
 	return usedTokens + reserve + headroom <= contextWindow;
 }
 
-/** 大候选池预过滤：保证决策池不超过 maxDecisionCandidates（默认 12 个） */
-export function prefilterDecisionCandidates(
-	candidates: readonly ResolvedCandidate[],
-	currentModelKey?: string,
-	maxCount = MAX_DECISION_CANDIDATES,
-): ResolvedCandidate[] {
-	if (candidates.length <= maxCount) return [...candidates];
-
-	const picked: ResolvedCandidate[] = [];
-	const seen = new Set<string>();
-
-	if (currentModelKey) {
-		const current = candidates.find((c) => c.key === currentModelKey);
-		if (current) {
-			picked.push(current);
-			seen.add(current.key);
-		}
-	}
-
-	const remaining = candidates.filter((c) => !seen.has(c.key));
-	const byTier: Record<CostTier, ResolvedCandidate[]> = {
-		premium: [],
-		balanced: [],
-		budget: [],
-	};
-	for (const c of remaining) {
-		byTier[c.profile.costTier].push(c);
-	}
-	for (const tier of ["premium", "balanced", "budget"] as const) {
-		byTier[tier].sort((a, b) => b.profile.priority - a.profile.priority);
-	}
-
-	const tiers: CostTier[] = ["premium", "balanced", "budget"];
-	let progressed = true;
-	while (picked.length < maxCount && progressed) {
-		progressed = false;
-		for (const tier of tiers) {
-			if (picked.length >= maxCount) break;
-			const next = byTier[tier].shift();
-			if (!next) continue;
-			progressed = true;
-			if (!seen.has(next.key)) {
-				seen.add(next.key);
-				picked.push(next);
-			}
-		}
-	}
-
-	return picked;
-}
-
 /** 解析并过滤候选模型池 */
 export function buildCandidatePool(params: {
 	modelRegistry: Pick<ModelRegistry, "find" | "getAvailable" | "hasConfiguredAuth">;
 	config: FusionRouterConfig;
 	healthTracker: ModelHealthTracker;
 	usedTokens?: number;
-	currentModelKey?: string;
 }): CandidatePoolSnapshot {
-	const { modelRegistry, config, healthTracker, usedTokens, currentModelKey } = params;
+	const { modelRegistry, config, healthTracker, usedTokens } = params;
 	const availableModels = modelRegistry.getAvailable().filter((m) => !isVirtualCatalogModel(m));
 	const availableMap = new Map<string, Model<Api>>();
 	for (const m of availableModels) {
@@ -282,7 +185,8 @@ export function buildCandidatePool(params: {
 
 	// 防死锁兜底：若所有健康模型都超出上下文限制，保留原健康列表交给 Pi 原生 Compaction 处理
 	const effectiveContextSafe = contextSafe.length > 0 ? contextSafe : effectiveHealthy;
-	const forDecision = prefilterDecisionCandidates(effectiveContextSafe, currentModelKey);
+	// 决策候选不设上限：候选池中全部健康且上下文安全的模型都参与每次决策
+	const forDecision = [...effectiveContextSafe];
 
 	return {
 		allResolved,

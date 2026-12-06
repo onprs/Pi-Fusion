@@ -127,6 +127,8 @@ export interface WorkspaceItem {
 	allowSpace?: boolean;
 	/** 激活回调；返回 "close" 时关闭当前工作台 */
 	onActivate?: (spacePressed: boolean) => void | "close" | Promise<void | "close">;
+	/** 删除回调；提供时按 Del 键触发（适合列表中的可删除条目） */
+	onDelete?: () => void | Promise<void>;
 }
 
 export interface WorkspaceSection {
@@ -442,15 +444,9 @@ export async function openTabbedSplitWorkspace(
 				tui.requestRender();
 			};
 
-			const triggerSelected = (spacePressed: boolean): void => {
-				if (busy) return;
-				const sec = getActiveSection();
-				if (!sec || sec.items.length === 0) return;
-				const item = sec.items[getSelectedIndex(sec)];
-				if (!item?.onActivate) return;
-				if (spacePressed && !item.allowSpace) return;
-
-				const maybePromise = item.onActivate(spacePressed);
+			/** 触发回调并在异步完成后刷新界面；返回 "close" 时关闭工作台 */
+			const runAction = (action: () => void | "close" | Promise<void | "close">): void => {
+				const maybePromise = action();
 				if (maybePromise && typeof (maybePromise as Promise<unknown>).then === "function") {
 					busy = true;
 					void (maybePromise as Promise<void | "close">)
@@ -475,6 +471,25 @@ export async function openTabbedSplitWorkspace(
 					}
 					refreshSpec();
 				}
+			};
+
+			const triggerSelected = (spacePressed: boolean): void => {
+				if (busy) return;
+				const sec = getActiveSection();
+				if (!sec || sec.items.length === 0) return;
+				const item = sec.items[getSelectedIndex(sec)];
+				if (!item?.onActivate) return;
+				if (spacePressed && !item.allowSpace) return;
+				runAction(() => item.onActivate!(spacePressed));
+			};
+
+			const deleteSelected = (): void => {
+				if (busy) return;
+				const sec = getActiveSection();
+				if (!sec || sec.items.length === 0) return;
+				const item = sec.items[getSelectedIndex(sec)];
+				if (!item?.onDelete) return;
+				runAction(() => item.onDelete!());
 			};
 
 			return {
@@ -712,6 +727,10 @@ export async function openTabbedSplitWorkspace(
 					}
 					if (data === " ") {
 						triggerSelected(true);
+						return;
+					}
+					if (matchesKey(data, "delete")) {
+						deleteSelected();
 					}
 				},
 			};

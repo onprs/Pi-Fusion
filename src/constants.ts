@@ -28,9 +28,6 @@ export const DEFAULT_EFFORTS: Readonly<Record<string, string>> = {
 };
 
 /** 候选池与分类器限制常量 */
-export const MAX_CONFIGURED_CANDIDATES = 32;
-export const MAX_DECISION_CANDIDATES = 12;
-export const MAX_AUTO_DISCOVERED_CANDIDATES = 12;
 export const MAX_CLASSIFIER_REQUEST_CHARS = 2000;
 export const MAX_CLASSIFIER_CONTEXT_ITEMS = 6;
 export const MAX_CLASSIFIER_ITEM_CHARS = 320;

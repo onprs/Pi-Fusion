@@ -16,9 +16,9 @@ Pi-Fusion 通过 `pi.registerVirtualModel` 注册虚拟模型（默认 `router/f
 |---|---|
 | `src/types.ts` | 配置、补丁、路由状态、健康快照与决策输入输出类型 |
 | `src/constants.ts` | 默认配置、家族启发式画像、故障识别正则、分类器优先级与别名、各类上限 |
-| `src/config.ts` | 默认 / 全局 / 项目三层合并、校验、旧版三档配置迁移、按层写入 |
+| `src/config.ts` | 默认 / 全局 / 项目三层合并、校验、旧版三档配置迁移、按层写入与按层删除候选模型 |
 | `src/health.ts` | 故障分类、冷却表、`1500ms` 防抖去重与指数退避 |
-| `src/catalog.ts` | 候选池解析（显式配置或自动发现）、健康过滤、上下文容量守卫、大池预收敛 |
+| `src/catalog.ts` | 候选池解析（显式配置或自动发现）、健康过滤、上下文容量守卫 |
 | `src/effort.ts` | 按 `thinkingMode`、画像 `effortMap` 与模型能力解析并 Clamp 思考强度 |
 | `src/classifier.ts` | 分类器链解析、自定义端点注册、紧凑摘要构造、响应校验、超时与备用链 |
 | `src/classifier-transport.ts` | 自定义决策端点的协议实现（System One 原生、Workers AI、OpenAI Decisions），按线格式发送请求并解析答案 |
@@ -52,15 +52,17 @@ Pi-Fusion 通过 `pi.registerVirtualModel` 注册虚拟模型（默认 `router/f
 
 默认写入范围：存在项目配置时写项目层，否则写全局层。候选池处于自动发现状态时修改单个模型，会先把当前发现结果写入配置，保证候选池其余部分不变。
 
+移除候选模型走 `index.ts` 的 `removeModelFromConfig` → `removeModelFromLayer`：只删除目标层级文件中的该条目，不改其他层级与其他字段；该层未定义该模型时不写入并提示切换保存位置。自动发现状态下移除模型时，把候选池固定为其余模型。
+
 ## 候选池
 
 `buildCandidatePool` 每次路由时构建：
 
-1. `config.models` 非空时使用其中 `enabled` 的模型，否则从 `getAvailable()` 自动发现（排除 `pi-virtual`，超过 12 个时按成本档位轮转选取）。
+1. `config.models` 非空时使用其中 `enabled` 的模型，否则从 `getAvailable()` 自动发现全部物理模型（排除 `pi-virtual`）。候选池不设数量上限。控制中心「模型」分区的「添加模型」列出不在候选池中的已认证物理模型，选中后按家族启发式生成画像并通过 `buildModelChangePatch` 写入（自动发现状态下先写入当前发现结果）；选中模型按 Del 或在编辑面板选择「移除」可删除该模型。
 2. 仅保留已认证的物理模型，并用家族启发式补全空的 `specialty` 与上下文参数。
 3. 过滤冷却中的模型；全部冷却时保留全量兜底。
 4. 按已用 Token 过滤上下文窗口不足的模型；全部不足时保留健康列表交给 Pi 原生 Compaction。
-5. 预收敛为最多 12 个决策候选（保留当前模型）。
+5. 决策候选不设上限：`forDecision` 为全部健康且上下文安全的候选。
 
 ## 路由状态机
 

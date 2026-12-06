@@ -1,6 +1,6 @@
-import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { buildCandidatePool, discoverCandidatesFromRegistry, isVirtualCatalogModel } from "./catalog.ts";
+import { buildCandidatePool, discoverCandidatesFromRegistry, inferFamilyProfile, isVirtualCatalogModel } from "./catalog.ts";
 import {
 	buildClassifierContext,
 	buildClassifierInputSummary,
@@ -61,6 +61,12 @@ export interface FusionCommandRuntime {
 		patch: PartialFusionRouterConfig,
 		scope?: SaveScope,
 	) => { config: FusionRouterConfig; savedPath: string };
+	/** 从指定层级删除一个候选模型条目并重新加载配置；该层未定义该模型时 removed 为 false */
+	removeModelFromConfig: (
+		provider: string,
+		id: string,
+		scope?: SaveScope,
+	) => { removed: boolean; config: FusionRouterConfig };
 	getHealthTracker: () => ModelHealthTracker;
 	getLastState: () => FusionRouteState | undefined;
 }
@@ -240,7 +246,6 @@ function buildStatusLinesFromChain(
 		modelRegistry: ctx.modelRegistry,
 		config,
 		healthTracker,
-		currentModelKey: state?.selectedModel,
 	});
 	const custom = resolveCustomClassifierTarget(config.classifier);
 	const cooling = healthTracker
@@ -774,6 +779,18 @@ function listManagedModels(
 	};
 }
 
+/** 列出可加入候选池的已认证物理模型：不在当前候选池中的部分，按提供商与模型 ID 排序 */
+function listAddableModels(
+	ctx: ExtensionCommandContext,
+	config: FusionRouterConfig,
+): Model<Api>[] {
+	const inPool = new Set(listManagedModels(ctx, config).entries.map((entry) => entry.key));
+	return ctx.modelRegistry
+		.getAvailable()
+		.filter((model) => !isVirtualCatalogModel(model) && !inPool.has(modelKey(model.provider, model.id)))
+		.sort((a, b) => a.provider.localeCompare(b.provider) || a.id.localeCompare(b.id));
+}
+
 /** 解析模型键：必须是候选列表中的模型或当前已认证的物理模型 */
 function resolveManagedModelKey(
 	ctx: ExtensionCommandContext,
@@ -912,6 +929,48 @@ function importModels(
 		options?.silent ? undefined : (_cfg, savedPath) => `已导入 ${discovered.length} 个候选物理模型并保存至 ${savedPath}`,
 		scope,
 	);
+}
+
+/**
+ * 从候选池移除模型：
+ * - 已配置时删除目标层级中的条目；该层未定义该模型时不写入并提示切换保存位置
+ * - 自动发现时把候选池固定为其余模型
+ * 返回是否已移除
+ */
+function removeModelFromPool(
+	ctx: ExtensionCommandContext,
+	runtime: FusionCommandRuntime,
+	key: string,
+	scope: SaveScope,
+): boolean {
+	const config = runtime.getLoadedConfig().config;
+	const { entries, discovered } = listManagedModels(ctx, config);
+	const entry = entries.find((candidate) => candidate.key === key);
+	if (!entry) return false;
+
+	if (discovered) {
+		const others = entries.filter((candidate) => candidate.key !== key).map((candidate) => ({ ...candidate.profile }));
+		return applyConfigPatch(ctx, runtime, { models: others }, undefined, scope) !== undefined;
+	}
+
+	try {
+		const { removed, config: reloaded } = runtime.removeModelFromConfig(entry.profile.provider, entry.profile.id, scope);
+		updateRouterStatusBar(ctx, reloaded, runtime.getLastState());
+		if (!removed) {
+			sendCommandOutput(ctx, `${scopeLabel(scope)}配置未定义 ${key}，请切换到定义它的配置层后再移除。`, "warning");
+			return false;
+		}
+		if (reloaded.models.some((model) => modelKey(model.provider, model.id) === key)) {
+			sendCommandOutput(ctx, `已从${scopeLabel(scope)}配置移除 ${key}，另一层配置仍定义了该模型。`, "warning");
+		} else if (reloaded.models.length === 0) {
+			sendCommandOutput(ctx, "候选池已清空，已恢复自动发现。", "info");
+		}
+		return true;
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		sendCommandOutput(ctx, `保存配置失败：${message}`, "error");
+		return false;
+	}
 }
 
 function setModelEnabled(
@@ -1083,6 +1142,13 @@ async function editManagedModel(
 				valueTone: "muted",
 				hint: entry.key,
 			},
+			{
+				value: "remove",
+				label: "移除",
+				valueBadge: "移除 ›",
+				valueTone: "warning",
+				hint: "从候选池中删除该模型",
+			},
 		];
 
 		const picked = await selectMenuPanel(ctx, {
@@ -1150,8 +1216,61 @@ async function editManagedModel(
 				if (value !== undefined && value.trim()) setModelField(ctx, runtime, key, "label", value, scope, silent);
 				break;
 			}
+			case "remove":
+				removeModelFromPool(ctx, runtime, key, scope);
+				return;
 		}
 	}
+}
+
+/** 交互式从 Pi 模型列表中选择模型加入候选池；自动发现状态下先写入当前发现结果，保持候选池其余部分不变 */
+async function promptAddModel(
+	ctx: ExtensionCommandContext,
+	runtime: FusionCommandRuntime,
+	scope: SaveScope,
+): Promise<void> {
+	const config = runtime.getLoadedConfig().config;
+	const addable = listAddableModels(ctx, config);
+	if (addable.length === 0) {
+		sendCommandOutput(ctx, "没有可添加的已认证物理模型。", "info");
+		return;
+	}
+
+	const picked = await selectMenuPanel(ctx, {
+		title: `添加模型（${addable.length} 个可用）`,
+		headerBadge: buildHeaderBadge(config, scope),
+		items: addable.map((model) => {
+			const inferred = inferFamilyProfile(model);
+			return {
+				value: modelKey(model.provider, model.id),
+				label: model.id,
+				hint: `${model.provider} · ${costTierLabel(inferred.costTier)} · P${inferred.priority}`,
+				selectLabel: `${model.provider}/${model.id}`,
+			};
+		}),
+	});
+	if (!picked) return;
+
+	const target = addable.find((model) => modelKey(model.provider, model.id) === picked);
+	if (!target) return;
+	const inferred = inferFamilyProfile(target);
+	const latest = runtime.getLoadedConfig().config;
+	applyConfigPatch(
+		ctx,
+		runtime,
+		buildModelChangePatch(ctx, latest, {
+			provider: target.provider,
+			id: target.id,
+			label: target.name || target.id,
+			enabled: true,
+			priority: inferred.priority,
+			costTier: inferred.costTier,
+			specialty: inferred.specialty,
+			avoid: inferred.avoid,
+		}),
+		undefined,
+		scope,
+	);
 }
 
 /** 交互式选择默认回退模型 */
@@ -1512,7 +1631,6 @@ async function openFusionHub(
 				modelRegistry: ctx.modelRegistry,
 				config,
 				healthTracker,
-				currentModelKey: state?.selectedModel,
 			});
 
 			const rawExplainLines = buildExplainLines(state);
@@ -1744,7 +1862,8 @@ async function openFusionHub(
 			];
 
 			// ── 分区 3：模型 ──
-			const { entries: managedEntries, discovered: modelsDiscovered } = listManagedModels(ctx, config);
+			const { entries: managedEntries } = listManagedModels(ctx, config);
+			const addableCount = listAddableModels(ctx, config).length;
 			const duplicatedIds = new Set(
 				managedEntries.map((e) => e.profile.id).filter((id) => managedEntries.filter((e) => e.profile.id === id).length > 1),
 			);
@@ -1793,9 +1912,19 @@ async function openFusionHub(
 					label: "导入已认证模型",
 					value: "导入 ›",
 					valueTone: "muted",
-					hint: modelsDiscovered ? `自动发现的 ${managedEntries.length} 个写入配置` : "同步已认证模型到配置",
+					hint: "把全部已认证物理模型写入配置",
 					onActivate: () => {
 						importModels(ctx, runtime, scopeRef.value, { silent: true });
+					},
+				},
+				{
+					id: "addModel",
+					label: "添加模型",
+					value: "添加 ›",
+					valueTone: "muted",
+					hint: `从 Pi 模型列表选择（${addableCount} 个可添加）`,
+					onActivate: async () => {
+						await promptAddModel(ctx, runtime, scopeRef.value);
 					},
 				},
 				...managedEntries.map((entry): WorkspaceItem => {
@@ -1813,6 +1942,9 @@ async function openFusionHub(
 								return;
 							}
 							setModelEnabled(ctx, runtime, entry.key, !entry.profile.enabled, scopeRef.value, { silent: true });
+						},
+						onDelete: () => {
+							removeModelFromPool(ctx, runtime, entry.key, scopeRef.value);
 						},
 					};
 				}),
@@ -2144,7 +2276,7 @@ async function openFusionHub(
 						id: "models",
 						title: "模型",
 						items: modelItems,
-						footerHint: "←→ 切页 · ↑↓ 移动 · Space 启停 · Enter 编辑 · Esc 退出",
+						footerHint: "←→ 切页 · ↑↓ 移动 · Space 启停 · Enter 编辑 · Del 移除 · Esc 退出",
 					},
 					{ id: "decision", title: "决策", items: decisionItems },
 					{ id: "health", title: "健康", items: healthItems },

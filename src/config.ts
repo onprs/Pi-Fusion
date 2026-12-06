@@ -11,7 +11,6 @@ import {
 	DEFAULT_MIN_SWITCH_CONFIDENCE,
 	DEFAULT_VIRTUAL_THINKING_LEVELS,
 	MAX_CLASSIFIER_TIMEOUT_MS,
-	MAX_CONFIGURED_CANDIDATES,
 	MIN_CLASSIFIER_TIMEOUT_MS,
 } from "./constants.ts";
 import type {
@@ -380,12 +379,7 @@ function mergeCandidateArrays(
 			merged.set(key, normalized);
 		}
 	}
-	const result = Array.from(merged.values());
-	if (result.length > MAX_CONFIGURED_CANDIDATES) {
-		warnings.push(`候选模型数量超过上限 ${MAX_CONFIGURED_CANDIDATES}，已截断多余条目`);
-		return result.slice(0, MAX_CONFIGURED_CANDIDATES);
-	}
-	return result;
+	return Array.from(merged.values());
 }
 
 /** 校验并合并局部配置到基础配置 */
@@ -763,6 +757,34 @@ function readConfigLayer(filePath: string): Record<string, unknown> {
 	}
 	const { patch, migratedFrom } = migrateLegacyConfig(data);
 	return migratedFrom ? (patch as Record<string, unknown>) : data;
+}
+
+/**
+ * 从指定层级的配置文件中删除一个候选模型条目，不影响其他层级与其他字段。
+ * 该层未定义该模型时返回 false 且不写入文件
+ */
+export function removeModelFromLayer(
+	provider: string,
+	id: string,
+	options?: {
+		scope?: "global" | "project";
+		cwd?: string;
+		agentDir?: string;
+	},
+): boolean {
+	const targetPath = resolveScopePath(options);
+	const layer = readConfigLayer(targetPath);
+	const models = layer.models;
+	if (!Array.isArray(models)) return false;
+
+	const key = modelKey(provider, id);
+	const next = models.filter((entry) => !(isPlainObject(entry) && rawModelKey(entry) === key));
+	if (next.length === models.length) return false;
+
+	if (next.length === 0) delete layer.models;
+	else layer.models = next;
+	writeJsonFileAtomic(targetPath, layer);
+	return true;
 }
 
 /**

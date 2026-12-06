@@ -6,7 +6,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { registerCustomClassifierEndpoint } from "./classifier.ts";
 import { registerFusionCommands } from "./commands.ts";
-import { loadFusionRouterConfig, modelKey, saveConfigPatchToLayer } from "./config.ts";
+import { loadFusionRouterConfig, modelKey, removeModelFromLayer, saveConfigPatchToLayer } from "./config.ts";
 import { DEFAULT_VIRTUAL_THINKING_LEVELS } from "./constants.ts";
 import { ModelHealthTracker } from "./health.ts";
 import { routeRequest } from "./router.ts";
@@ -109,6 +109,18 @@ export default function (pi: ExtensionAPI): void {
 		return { config: loaded.config, savedPath };
 	};
 
+	const removeModelFromConfig = (
+		provider: string,
+		id: string,
+		scope?: "global" | "project",
+	): { removed: boolean; config: FusionRouterConfig } => {
+		const targetScope = scope ?? (loadedConfig.projectExists ? "project" : "global");
+		// 仅删除目标层级文件中的条目，再按全局 < 项目的顺序重新加载
+		const removed = removeModelFromLayer(provider, id, { scope: targetScope, cwd: currentCwd });
+		const loaded = reloadConfigForCwd();
+		return { removed, config: loaded.config };
+	};
+
 	// 初次加载时注册虚拟模型（满足 --list-models 等离线/无会话命令）
 	registerVirtualModelFromConfig(loadedConfig.config);
 
@@ -161,6 +173,7 @@ export default function (pi: ExtensionAPI): void {
 		getLoadedConfig: () => loadedConfig,
 		reloadConfig: reloadConfigForCwd,
 		updateAndSaveConfig,
+		removeModelFromConfig,
 		getHealthTracker: () => healthTracker,
 		getLastState: () => lastState,
 	});

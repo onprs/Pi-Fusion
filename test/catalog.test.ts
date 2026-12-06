@@ -22,7 +22,7 @@ function makeModel(provider: string, id: string, overrides: Partial<Model<Api>> 
 }
 
 describe("catalog 候选模型池与容量守卫", () => {
-	it("自动排除虚拟模型与未认证模型，并在大池场景收敛到最多 12 个模型", () => {
+	it("自动排除虚拟模型与未认证模型，候选池与决策候选均不设上限", () => {
 		const models: Model<Api>[] = [
 			makeModel("router", "fusion", { api: "pi-virtual" as Api }),
 		];
@@ -44,13 +44,13 @@ describe("catalog 候选模型池与容量守卫", () => {
 			modelRegistry: registry,
 			config: cfg,
 			healthTracker: tracker,
-			currentModelKey: "anthropic/claude-sonnet-1",
 		});
 
 		assert.equal(pool.discoveredFromRegistry, true);
 		assert.equal(pool.allResolved.some((c) => c.key === "router/fusion"), false);
 		assert.equal(pool.allResolved.some((c) => c.key === "openai/gpt-5-no-auth"), false);
-		assert.equal(pool.forDecision.length <= 12, true);
+		assert.equal(pool.allResolved.length, 16);
+		assert.equal(pool.forDecision.length, 16);
 	});
 
 	it("已用 Token 超过上限时排除小窗口模型，全部超限时触发防死锁兜底", () => {

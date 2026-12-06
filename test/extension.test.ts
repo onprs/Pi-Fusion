@@ -447,6 +447,128 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		assert.equal(projectMini?.priority, 60);
 	});
 
+	it("模型页可从 Pi 模型列表添加候选模型，候选池其余部分不变", async () => {
+		writeProjectModels();
+		const h = createHarness(root);
+		const withGemini = [
+			makeChatModel("anthropic", "claude-opus-4-5"),
+			makeChatModel("openai", "gpt-4o-mini"),
+			makeChatModel("google", "gemini-2.5-pro"),
+		];
+		h.ctx.modelRegistry.getAvailable = () => withGemini;
+		h.ctx.modelRegistry.find = (p: string, id: string) => withGemini.find((m) => m.provider === p && m.id === id);
+		await h.startSession();
+
+		const byPrefix = (prefix: string) => (options: string[]) => options.find((o) => o.startsWith(prefix));
+		h.selectAnswers.push(byPrefix("模型（"), byPrefix("添加模型"), "google/gemini-2.5-pro", "返回分区列表", undefined);
+		await h.run("models");
+
+		// 已配置候选池只追加新模型，原有条目保持不变；画像取家族启发式
+		const models = h.readJson(h.projectPath).models as Array<Record<string, unknown>>;
+		assert.equal(models.length, 3);
+		const added = models.find((m) => m.id === "gemini-2.5-pro");
+		assert.equal(added?.provider, "google");
+		assert.equal(added?.enabled, true);
+		assert.equal(added?.costTier, "balanced");
+		assert.equal(added?.priority, 82);
+		assert.equal(typeof added?.specialty, "string");
+		assert.equal(models.find((m) => m.id === "gpt-4o-mini")?.priority, 60);
+	});
+
+	it("候选池不设上限：超过 32 个模型仍可继续添加并完整加载", async () => {
+		const bigPool = Array.from({ length: 40 }, (_, i) => ({
+			provider: "openai",
+			id: `model-${String(i + 1).padStart(2, "0")}`,
+			priority: 50,
+			costTier: "balanced",
+			specialty: "general",
+		}));
+		const projectPath = join(root, "project", ".pi", "fusion-router.json");
+		writeFileSync(projectPath, JSON.stringify({ models: bigPool }), "utf8");
+		const h = createHarness(root);
+		const available = [...bigPool.map((m) => makeChatModel(m.provider, m.id)), makeChatModel("google", "gemini-2.5-pro")];
+		h.ctx.modelRegistry.getAvailable = () => available;
+		h.ctx.modelRegistry.find = (p: string, id: string) => available.find((m) => m.provider === p && m.id === id);
+		await h.startSession();
+
+		const byPrefix = (prefix: string) => (options: string[]) => options.find((o) => o.startsWith(prefix));
+		h.selectAnswers.push(byPrefix("模型（"), byPrefix("添加模型"), "google/gemini-2.5-pro", "返回分区列表", undefined);
+		await h.run("models");
+
+		const models = h.readJson(projectPath).models as Array<Record<string, unknown>>;
+		assert.equal(models.length, 41);
+		assert.equal(models.some((m) => m.id === "gemini-2.5-pro"), true);
+	});
+
+	it("模型页可从候选池移除模型，其余模型与字段保持不变", async () => {
+		writeProjectModels();
+		const h = createHarness(root);
+		await h.startSession();
+
+		const byPrefix = (prefix: string) => (options: string[]) => options.find((o) => o.startsWith(prefix));
+		h.selectAnswers.push(
+			byPrefix("模型（"),
+			byPrefix("gpt-4o-mini"),
+			byPrefix("移除"),
+			"返回分区列表",
+			undefined,
+		);
+		await h.run("models");
+
+		const models = h.readJson(h.projectPath).models as Array<Record<string, unknown>>;
+		assert.deepEqual(models.map((m) => `${m.provider}/${m.id}`), ["anthropic/claude-opus-4-5"]);
+		assert.equal(models[0]?.priority, 95);
+		assert.equal(models[0]?.specialty, "hard architecture");
+	});
+
+	it("模型定义在另一层配置时提示切换保存位置，切换后可移除", async () => {
+		writeFileSync(
+			join(root, "agent", "fusion-router.json"),
+			JSON.stringify({ models: [{ provider: "anthropic", id: "claude-opus-4-5", priority: 95, costTier: "premium", specialty: "hard architecture" }] }),
+			"utf8",
+		);
+		writeFileSync(join(root, "project", ".pi", "fusion-router.json"), JSON.stringify({ mode: "auto" }), "utf8");
+		const h = createHarness(root);
+		await h.startSession();
+
+		const byPrefix = (prefix: string) => (options: string[]) => options.find((o) => o.startsWith(prefix));
+		h.selectAnswers.push(
+			// 项目层（默认保存位置）未定义该模型：提示切换，不写入
+			byPrefix("模型（"),
+			byPrefix("claude-opus-4-5"),
+			byPrefix("移除"),
+			"返回分区列表",
+			// 切到全局层后再次移除
+			byPrefix("概览（"),
+			byPrefix("保存位置"),
+			"返回分区列表",
+			byPrefix("模型（"),
+			byPrefix("claude-opus-4-5"),
+			byPrefix("移除"),
+			"返回分区列表",
+			undefined,
+		);
+		await h.run("models");
+
+		assert.equal(h.notifications.some((n) => n.includes("项目配置未定义 anthropic/claude-opus-4-5")), true);
+		assert.equal(h.notifications.some((n) => n.includes("候选池已清空，已恢复自动发现")), true);
+		assert.equal(h.readJson(h.globalPath).models, undefined);
+		// 项目层未被写入
+		assert.deepEqual(h.readJson(h.projectPath), { mode: "auto" });
+	});
+
+	it("自动发现状态下移除模型会把候选池固定为其余模型", async () => {
+		const h = createHarness(root);
+		await h.startSession();
+
+		const byPrefix = (prefix: string) => (options: string[]) => options.find((o) => o.startsWith(prefix));
+		h.selectAnswers.push(byPrefix("模型（"), byPrefix("gpt-4o-mini"), byPrefix("移除"), "返回分区列表", undefined);
+		await h.run("models");
+
+		const models = h.readJson(h.globalPath).models as Array<Record<string, unknown>>;
+		assert.deepEqual(models.map((m) => `${m.provider}/${m.id}`), ["anthropic/claude-opus-4-5"]);
+	});
+
 	it("交互式切换决策分类器并配置、清除自定义决策端点", async () => {
 		const h = createHarness(root);
 		await h.startSession();
@@ -695,8 +817,9 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		assert.equal(explainWide.some((l) => l.includes("最近决策") && l.includes("restored")), true);
 		assert.equal(policyWide.some((l) => l.includes("思考强度") && l.includes("透传")), true);
 
-		// 模型页直接列出候选模型，决策页提供 System One 端点入口，健康页提供重置入口
+		// 模型页直接列出候选模型并提供添加入口，决策页提供 System One 端点入口，健康页提供重置入口
 		assert.equal(modelsWide.some((l) => l.includes("claude-opus-4-5") && l.includes("anthropic · P95 · 旗舰")), true);
+		assert.equal(modelsWide.some((l) => l.includes("添加模型") && l.includes("0 个可添加")), true);
 		assert.equal(decisionWide.some((l) => l.includes("System One 端点") && l.includes("未配置")), true);
 		assert.equal(healthWide.some((l) => l.includes("重置冷却") && l.includes("全部健康")), true);
 
@@ -755,9 +878,61 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		const firstListRowIndex = frames[0]!.findIndex((l) => l.includes("默认回退模型"));
 		assert.ok(firstListRowIndex >= 0);
 		assert.equal(frames[1]![firstListRowIndex]!.includes("默认回退模型"), true);
-		// 第 3 帧滚动推进后，「默认回退模型」滚出顶部，底栏显示 11/15 ↕（12 个自动发现模型 + 3 个操作）
+		// 第 3 帧滚动推进后，「默认回退模型」滚出顶部，底栏显示 11/18 ↕（14 个自动发现模型 + 4 个操作）
 		assert.equal(frames[2]![firstListRowIndex]!.includes("默认回退模型"), false);
-		assert.equal(frames[2]!.some((l) => l.includes("11/15 ↕")), true);
+		assert.equal(frames[2]!.some((l) => l.includes("11/18 ↕")), true);
+	});
+
+	it("TUI 模型页按 Del 移除候选模型", async () => {
+		writeProjectModels();
+		const h = createHarness(root);
+		await h.startSession();
+
+		let before: string[] = [];
+		let after: string[] = [];
+		(h.ctx as unknown as { mode: string }).mode = "tui";
+		(h.ctx.ui as unknown as { custom: unknown }).custom = async (
+			factory: (
+				tui: { requestRender: () => void },
+				theme: { fg: (_c: string, s: string) => string; bold: (s: string) => string },
+				kb: unknown,
+				done: (result: unknown) => void,
+			) => { render: (w: number) => string[]; handleInput: (d: string) => void },
+		) => {
+			let resolveDone: (value: unknown) => void = () => {};
+			const result = new Promise<unknown>((resolve) => {
+				resolveDone = resolve;
+			});
+			let finished = false;
+			const comp = factory(
+				{ requestRender: () => {} },
+				{ fg: (_c: string, s: string) => s, bold: (s: string) => s },
+				{},
+				() => {
+					finished = true;
+					resolveDone(undefined);
+				},
+			);
+
+			// 切到模型页，选中第一个模型行（默认回退模型、备用回退链、导入、添加之后）并按 Del
+			comp.handleInput("3");
+			before = comp.render(100);
+			for (let i = 0; i < 4; i++) comp.handleInput("\x1b[B");
+			comp.handleInput("\x1b[3~");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			after = comp.render(100);
+			if (!finished) comp.handleInput("\x1b");
+			return result;
+		};
+
+		await h.run("");
+
+		// 候选池按优先级排序，首个模型行是 claude-opus-4-5；按 Del 后该模型从列表与配置中消失
+		assert.equal(before.some((l) => l.includes("claude-opus-4-5")), true);
+		assert.equal(after.some((l) => l.includes("claude-opus-4-5")), false);
+		assert.equal(after.some((l) => l.includes("gpt-4o-mini")), true);
+		const models = h.readJson(h.projectPath).models as Array<Record<string, unknown>>;
+		assert.deepEqual(models.map((m) => `${m.provider}/${m.id}`), ["openai/gpt-4o-mini"]);
 	});
 
 	it("子命令直接打开控制中心对应分区", async () => {
