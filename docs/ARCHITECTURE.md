@@ -21,7 +21,7 @@ Pi-Fusion 通过 `pi.registerVirtualModel` 注册虚拟模型（默认 `router/f
 | `src/catalog.ts` | 候选池解析（显式配置或自动发现）、健康过滤、上下文容量守卫 |
 | `src/effort.ts` | 按 `thinkingMode`、画像 `effortMap` 与模型能力解析并 Clamp 思考强度 |
 | `src/classifier.ts` | 分类器链解析、自定义端点注册、紧凑摘要构造、响应校验、超时与备用链 |
-| `src/classifier-transport.ts` | 自定义决策端点的协议实现（System One 原生、Workers AI、OpenAI Decisions），按线格式发送请求并解析答案 |
+| `src/classifier-transport.ts` | 自定义决策端点的协议实现（System One 原生、Workers AI、OpenAI Decisions），按线格式发送请求并解析答案；按候选地址自动匹配端点根地址 |
 | `src/policy.ts` | 轮次步数与连续工具错误统计、Thinking 签名保护、周期复查、切换收益门控 |
 | `src/router.ts` | `direct` / `retry` / `continuation` / `user` 四分支路由状态机 |
 | `src/labels.ts` | 界面展示文案：开关、运行模式、思考强度模式、成本档位、路由触发类型、端点协议、保存范围与路径缩写 |
@@ -128,9 +128,11 @@ Pi 仅在可重试的上游错误（`isRetryableAssistantError`）或上下文�
 
 ### 自定义端点
 
-`resolveCustomClassifierTarget` 解析 `customEndpoint`（`importFromPiClassifier` 时只读读取全局 `settings.json` 的 `classifier.baseUrl` / `classifier.model`），`registerCustomClassifierEndpoint` 以 `pi.registerProvider` 注册 `type: "classifier"` 模型，并在注册配置中提供各协议的 `classifiers` 实现（`src/classifier-transport.ts`）。Pi 运行时只为内置提供商或注册配置带 `classifiers` 的提供商启用 `classify`，缺少时调用返回 `Provider … does not support classification`。协议实现不引用 `@earendil-works/pi-ai/api/*`：Pi 扩展加载器只解析带别名的依赖入口，npm 安装布局下该子路径无法解析。密钥解析顺序：Pi `/login` 为该提供商保存的凭据 > `customEndpoint.apiKey`（明文，仅全局配置）> `$apiKeyEnv` > 已设置的 `CLASSIFIER_API_KEY` > 已设置的 `TYPESAFE_API_KEY` > `$CLASSIFIER_API_KEY`。`resolveClassifierApiKeyEnv` 解析环境变量名及其是否已设置，`resolveClassifierApiKeyValue` 给出直接请求用的密钥值。含明文密钥的配置文件以 0600 权限写入，`saveConfigPatchToLayer` 在项目层拒绝明文密钥。端点被清除或更换 `providerId` 时，`index.ts` 调用 `pi.unregisterProvider` 注销旧注册。
+`resolveCustomClassifierTarget` 解析 `customEndpoint`（`importFromPiClassifier` 时只读读取全局 `settings.json` 的 `classifier.baseUrl` / `classifier.model`），`registerCustomClassifierEndpoint` 以 `pi.registerProvider` 注册 `type: "classifier"` 模型，并在注册配置中提供各协议的 `classifiers` 实现（`src/classifier-transport.ts`）。Pi 运行时只为内置提供商或注册配置带 `classifiers` 的提供商启用 `classify`，缺少时调用返回 `Provider … does not support classification`。协议实现不引用 `@earendil-works/pi-ai/api/*`：Pi 扩展加载器只解析带别名的依赖入口，npm 安装布局下该子路径无法解析。密钥解析顺序：Pi `/login` 为该提供商保存的凭据 > `customEndpoint.apiKey`（明文，仅全局配置）> `$apiKeyEnv` > 已设置的 `CLASSIFIER_API_KEY` > 已设置的 `TYPESAFE_API_KEY` > `$CLASSIFIER_API_KEY`。
 
-控制中心「决策」分区的端点字段直接写入 `classifier.customEndpoint` 与 `classifier.model`，并把 `classifier.provider` 置为 `auto`，使自定义端点在链中优先。端点协议为 `typesafe-system-one` 时，`listSystemOneModels` 请求 `GET {baseUrl}/systemone/models` 读取 `{ data: [{ id }] }` 形式的模型列表；请求失败、响应格式不符或协议不是 System One 时回退到手动输入。`probeClassifier` 向单个决策模型发送最小 `bool` 问题验证连通性，永不抛异常。端点配置变更后先调用 `ctx.modelRegistry.refresh({ allowNetwork: false })` 再解析分类器链，避免读到旧的可用状态。
+端点地址自动匹配（`src/classifier-transport.ts`）：填写 API 根地址或完整端点地址都能命中，不匹配具体路径内容。请求先发往协议约定路径 `{baseUrl}/{协议路径}`（System One 为 `systemone`，Workers AI 为 `run`，OpenAI Decisions 为 `decisions`）；该地址返回 404 或 405 时依次改用上级目录的约定路径与填写地址本身。命中后把根地址写入模块级 `resolvedRootCache`（键为协议 + 填写地址），后续请求直接复用；已缓存的根地址再次返回 404 或 405 时清除缓存并重新匹配。鉴权失败、超时、取消与响应解析错误不触发切换。`requestSystemOneModels` 使用同一套候选：`{baseUrl}/systemone/models`、上级目录的 `systemone/models`、`{baseUrl}/models`。`resolveClassifierApiKeyEnv` 解析环境变量名及其是否已设置，`resolveClassifierApiKeyValue` 给出直接请求用的密钥值。含明文密钥的配置文件以 0600 权限写入，`saveConfigPatchToLayer` 在项目层拒绝明文密钥。端点被清除或更换 `providerId` 时，`index.ts` 调用 `pi.unregisterProvider` 注销旧注册。
+
+控制中心「决策」分区的端点字段直接写入 `classifier.customEndpoint` 与 `classifier.model`，并把 `classifier.provider` 置为 `auto`，使自定义端点在链中优先。端点协议为 `typesafe-system-one` 时，`listSystemOneModels` 通过 `requestSystemOneModels` 读取 `{ data: [{ id }] }` 形式的模型列表；请求失败、响应格式不符或协议不是 System One 时回退到手动输入。`probeClassifier` 向单个决策模型发送最小 `bool` 问题验证连通性，永不抛异常。端点配置变更后先调用 `ctx.modelRegistry.refresh({ allowNetwork: false })` 再解析分类器链，避免读到旧的可用状态。
 
 ### 提问结构
 

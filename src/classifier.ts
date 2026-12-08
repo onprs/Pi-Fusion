@@ -10,7 +10,7 @@ import type {
 	ModelsClassifierOptions,
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { CUSTOM_CLASSIFIER_IMPLEMENTATIONS } from "./classifier-transport.ts";
+import { CUSTOM_CLASSIFIER_IMPLEMENTATIONS, requestSystemOneModels } from "./classifier-transport.ts";
 
 export interface ClassifierLookupRegistry {
 	findOfType(type: "classifier", provider: string, modelId: string): ClassifierModel<ClassifierApi> | undefined;
@@ -150,8 +150,8 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * 从 System One 端点读取可用模型 ID 列表（`GET {baseUrl}/systemone/models`，响应形如 `{ data: [{ id }] }`）。
- * 端点不支持该路径、鉴权失败、超时或响应格式不符时返回空数组，调用方回退到手动输入。
+ * 从 System One 端点读取可用模型 ID 列表（响应形如 `{ data: [{ id }] }`）。
+ * 端点地址按候选顺序自动匹配；全部候选路由不存在、鉴权失败、超时或响应格式不符时返回空数组，调用方回退到手动输入。
  */
 export async function listSystemOneModels(params: {
 	baseUrl: string;
@@ -159,33 +159,18 @@ export async function listSystemOneModels(params: {
 	timeoutMs?: number;
 	fetchImpl?: typeof fetch;
 }): Promise<string[]> {
-	const base = params.baseUrl.trim().replace(/\/+$/, "");
-	if (!base) return [];
+	const body = await requestSystemOneModels(params);
+	if (body === undefined) return [];
+	const data = isPlainRecord(body) ? body.data : undefined;
+	if (!Array.isArray(data)) return [];
 
-	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? 4000);
-	try {
-		const response = await (params.fetchImpl ?? globalThis.fetch)(`${base}/systemone/models`, {
-			headers: params.apiKey ? { Authorization: `Bearer ${params.apiKey}` } : {},
-			signal: controller.signal,
-		});
-		if (!response.ok) return [];
-		const body: unknown = await response.json();
-		const data = isPlainRecord(body) ? body.data : undefined;
-		if (!Array.isArray(data)) return [];
-
-		const ids: string[] = [];
-		for (const item of data) {
-			const rawId = typeof item === "string" ? item : isPlainRecord(item) && typeof item.id === "string" ? item.id : undefined;
-			const id = rawId?.trim();
-			if (id && !ids.includes(id)) ids.push(id);
-		}
-		return ids;
-	} catch {
-		return [];
-	} finally {
-		clearTimeout(timer);
+	const ids: string[] = [];
+	for (const item of data) {
+		const rawId = typeof item === "string" ? item : isPlainRecord(item) && typeof item.id === "string" ? item.id : undefined;
+		const id = rawId?.trim();
+		if (id && !ids.includes(id)) ids.push(id);
 	}
+	return ids;
 }
 
 /** 决策模型连通性探测结果 */

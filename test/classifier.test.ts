@@ -19,6 +19,7 @@ import {
 	resolveCustomClassifierTarget,
 	runClassifierDecision,
 } from "../src/classifier.ts";
+import { resetClassifierEndpointCache } from "../src/classifier-transport.ts";
 import { createDefaultConfig } from "../src/config.ts";
 import type { ResolvedCandidate } from "../src/types.ts";
 
@@ -442,6 +443,7 @@ describe("classifier 决策器封装", () => {
 	});
 
 	it("从 System One 端点读取模型列表，异常时回退为空列表", async () => {
+		resetClassifierEndpointCache();
 		const requested: string[] = [];
 		const ids = await listSystemOneModels({
 			baseUrl: "https://classifier.example.com/v1/",
@@ -480,6 +482,40 @@ describe("classifier 决策器封装", () => {
 			[],
 		);
 		assert.deepEqual(await listSystemOneModels({ baseUrl: "  " }), []);
+	});
+
+	it("填写完整端点地址或非约定路径时自动匹配模型列表地址", async () => {
+		resetClassifierEndpointCache();
+		const requested: string[] = [];
+		const fetchImpl = (async (input: Parameters<typeof fetch>[0]) => {
+			const url = String(input);
+			requested.push(url);
+			if (url === "https://classifier.example.com/v1/systemone/models" || url === "https://gw.example.com/decision/models") {
+				return new Response(JSON.stringify({ data: [{ id: "jev/jev-latest" }] }), { status: 200 });
+			}
+			return new Response("", { status: 404 });
+		}) as typeof fetch;
+
+		assert.deepEqual(
+			await listSystemOneModels({ baseUrl: "https://classifier.example.com/v1/systemone", fetchImpl }),
+			["jev/jev-latest"],
+		);
+		assert.deepEqual(requested, [
+			"https://classifier.example.com/v1/systemone/systemone/models",
+			"https://classifier.example.com/v1/systemone/models",
+		]);
+
+		// 根地址缓存按填写地址隔离，另一个端点从自己的候选开始
+		requested.length = 0;
+		assert.deepEqual(
+			await listSystemOneModels({ baseUrl: "https://gw.example.com/decision", fetchImpl }),
+			["jev/jev-latest"],
+		);
+		assert.deepEqual(requested, [
+			"https://gw.example.com/decision/systemone/models",
+			"https://gw.example.com/systemone/models",
+			"https://gw.example.com/decision/models",
+		]);
 	});
 
 	it("决策模型连通性探测返回可用状态或失败原因且不抛异常", async () => {
