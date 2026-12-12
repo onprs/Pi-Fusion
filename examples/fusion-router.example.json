@@ -57,7 +57,8 @@
     "enabled": true,
     "autoFailover": true,
     "cooldownSeconds": 90,
-    "maxCooldownSeconds": 900
+    "maxCooldownSeconds": 900,
+    "maxFailoversPerTurn": 3
   },
   "preferences": "Prioritize accuracy for architecture and debugging, and prefer fast budget models for simple tasks.",
   "ui": {

@@ -7,6 +7,7 @@ import {
 	DEFAULT_CLASSIFIER_TIMEOUT_MS,
 	DEFAULT_EFFORTS,
 	DEFAULT_FUSION_ROUTER_CONFIG,
+	DEFAULT_MAX_FAILOVERS_PER_TURN,
 	DEFAULT_MIN_SWITCH_BENEFIT_CONFIDENCE,
 	DEFAULT_MIN_SWITCH_CONFIDENCE,
 	DEFAULT_VIRTUAL_THINKING_LEVELS,
@@ -590,6 +591,16 @@ export function mergeAndValidateConfig(
 		}
 		if (next.health.maxCooldownSeconds < next.health.cooldownSeconds) {
 			next.health.maxCooldownSeconds = next.health.cooldownSeconds;
+		}
+		if (h.maxFailoversPerTurn !== undefined) {
+			next.health.maxFailoversPerTurn = Math.floor(
+				clampNumber(
+					h.maxFailoversPerTurn,
+					base.health.maxFailoversPerTurn ?? DEFAULT_MAX_FAILOVERS_PER_TURN,
+					0,
+					10,
+				),
+			);
 		}
 	}
 

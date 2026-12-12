@@ -17,17 +17,18 @@ Pi-Fusion 通过 `pi.registerVirtualModel` 注册虚拟模型（默认 `router/f
 | `src/types.ts` | 配置、补丁、路由状态、健康快照与决策输入输出类型 |
 | `src/constants.ts` | 默认配置、家族启发式画像、故障识别正则、分类器优先级与别名、各类上限 |
 | `src/config.ts` | 默认 / 全局 / 项目三层合并、校验、旧版三档配置迁移、按层写入与按层删除候选模型 |
-| `src/health.ts` | 故障分类、冷却表、`1500ms` 防抖去重与指数退避 |
+| `src/health.ts` | 故障分类（单模型与 Provider 级作用域）、冷却表、`1500ms` 防抖去重与指数退避 |
+| `src/failover.ts` | `agent_before_settle` 边界故障转移协调器：非可重试错误拦截、`context_edit` 剔除失败响应与单轮转移次数控制 |
 | `src/catalog.ts` | 候选池解析（显式配置或自动发现）、健康过滤、上下文容量守卫 |
 | `src/effort.ts` | 按 `thinkingMode`、画像 `effortMap` 与模型能力解析并 Clamp 思考强度 |
 | `src/classifier.ts` | 分类器链解析、自定义端点注册、紧凑摘要构造、响应校验、超时与备用链 |
 | `src/classifier-transport.ts` | 自定义决策端点的协议实现（System One 原生、Workers AI、OpenAI Decisions），按线格式发送请求并解析答案；按候选地址自动匹配端点根地址 |
 | `src/policy.ts` | 轮次步数与连续工具错误统计、Thinking 签名保护、周期复查、切换收益门控 |
-| `src/router.ts` | `direct` / `retry` / `continuation` / `user` 四分支路由状态机 |
+| `src/router.ts` | `direct` / `retry`（含边界故障转移） / `continuation` / `user` 四分支路由状态机 |
 | `src/labels.ts` | 界面展示文案：开关、运行模式、思考强度模式、成本档位、路由触发类型、端点协议、保存范围与路径缩写 |
 | `src/ui.ts` | 状态栏、切换通知、`openTabbedSplitWorkspace` 单栏全宽固定高度横向分区工作台（固定列宽三列对齐、锚定视口滚动、窄屏固定单行说明）与 `selectMenuPanel` 单分区选择面板 |
 | `src/commands.ts` | `/fusion`（`/router`）5 分区控制中心（概览 / 策略 / 模型 / 决策 / 健康）、System One 端点配置、模型编辑面板、全部子命令与自动补全 |
-| `src/index.ts` | 扩展入口：加载配置、注册虚拟模型与自定义分类器端点、绑定事件与命令 |
+| `src/index.ts` | 扩展入口：加载配置、注册虚拟模型与自定义分类器端点、绑定事件（含 `agent_before_settle` 与 `agent_settled`）及命令 |
 
 ## 配置系统
 
@@ -75,13 +76,20 @@ Pi-Fusion 通过 `pi.registerVirtualModel` 注册虚拟模型（默认 `router/f
 
 用于 Compaction 摘要等 Agent 循环外调用。跳过分类器，优先当前模型或轻量健康模型，思考强度限制在 `off` / `low`，不返回状态。
 
-### `retry`
+### `retry` 与边界故障转移
 
-Pi 仅在可重试的上游错误（`isRetryableAssistantError`）或上下文溢出 Compaction 之后发起 `retry`。路由器：
+Pi 仅在可重试的上游错误（`isRetryableAssistantError`）或上下文溢出 Compaction 之后发起原生 `retry`。针对被 Pi 拦截为非可重试的故障（如 Google AI Ultra 月度配额耗尽、`insufficient_quota`、`billing`、`401`/`403`、以及内置重启用尽后），`BoundaryFailoverTracker` 在 `agent_before_settle` 边界钩子中：
 
-1. 用 `request.failed.message` 的 `stopReason` / `errorMessage` 更新健康表。
+1. 校验当前选中模型为本虚拟模型、`enabled` 与 `autoFailover` 开启、`event.outcome === "error"`、尚无其他扩展接管 `continue`，且尾部失败消息来自物理模型（排除虚拟模型自身路由报错）并存在可继续执行的上下文基础。
+2. 排除 `aborted`、`context_overflow`（含 `isContextOverflow`）及不可转移的确定性 `unknown` 错误；校验单轮连续故障转移次数未达 `health.maxFailoversPerTurn`（默认 3）且池中仍有未尝试、未触发 Provider 级失败且处于健康状态的候选模型。
+3. 满足条件时，通过 `{ type: "context_edit", targetId, replacement: null }` 将失败的 `assistant` 响应从模型投影中剔除（原始会话历史仍完整保留该条失败记录），记录 `pendingFailover` 并返回 `continue: true` 驱动 Pi 继续调用 `route()`。
+4. 若上限已达或无健康备用候选，则不剔除尾部错误且不请求继续，直接将真实原始错误信息保留在会话并结束运行。
+
+路由器收到 `reason === "retry"` 或 `deps.boundaryFailover` 后统一执行故障转移分支：
+
+1. 用失败消息的 `stopReason` / `errorMessage` 更新健康表（含 Provider 级作用域判定）。
 2. 上下文溢出时保持原模型。
-3. 开启 `autoFailover` 时从健康且不在 `attemptedModels` 中的候选里选取下一个模型，触发类型记为 `failover`。
+3. 开启 `autoFailover` 时排除 `attemptedModels` 与已发生 Provider 级失败的整个 Provider，从健康且上下文安全的候选中选取下一个模型，触发类型记为 `failover`。
 
 ### `continuation`
 
@@ -106,13 +114,14 @@ Pi 仅在可重试的上游错误（`isRetryableAssistantError`）或上下文�
 
 ## 健康管理
 
-`classifyModelFailure` 将错误分为 `rate_limit`、`unavailable`、`timeout`、`network`、`auth`、`missing`、`parameter`、`context_overflow`、`aborted`、`unknown`：
+`classifyModelFailure` 先剥离尾部 `[pi-retry-normalizer]` 附加提示（未知错误交由 `isRetryableAssistantError` 时仍保留原文本），将错误分为 `rate_limit`、`quota`、`unavailable`、`timeout`、`network`、`auth`、`missing`、`parameter`、`context_overflow`、`aborted`、`unknown`，并区分 `scope: "model" | "provider"`：
 
-- `aborted` 与 `context_overflow` 不冷却。
-- `unknown` 仅在 `isRetryableAssistantError` 判定为可重试时冷却。
-- 冷却时长按连续失败次数指数退避，上限 `maxCooldownSeconds`；认证类错误直接采用上限。
-- 同一模型同类错误在 `1500ms` 内只记录一次（`message_end` 与 `retry` 可能重复上报）。
-- 成功响应立即清除冷却记录。
+- `aborted` 与 `context_overflow`（同时调用 `isContextOverflow` 核验）不冷却、不触发故障转移。
+- `missing`（含 `404` 及特定模型不在订阅计划内的限制）按单模型冷却。
+- `auth`（`401`/`403`、密钥/凭据失效、账号无计划资格、账号停用等）与 `quota`（`402`、月度/日度配额耗尽如 `Monthly Google AI Ultra allowance reached`、`insufficient_quota`、`billing`、`available balance`、`GoUsageLimitError` 等；仅含每分钟/每秒 RPM/TPM 提示且无持久配额信号时降回单模型 `rate_limit`）按 Provider 级冷却，使同 Provider 下全部模型同步进入冷却，且直接采用上限时长 `maxCooldownSeconds`。
+- `unknown` 仅在 `isRetryableAssistantError` 判定为可重试时冷却并转移。
+- 单模型与 Provider 级记录均在 `1500ms` 内对同类错误防抖去重；除 `auth`/`missing`/`quota` 直接取 `maxCooldownSeconds` 外，其余错误按连续失败次数指数退避。
+- 同一 Provider 下任意模型返回成功响应后立即清除该模型及所属 Provider 冷却记录；`/fusion health reset` 支持按 `provider/model` 或 `provider` 名称手动重置。
 
 ## 决策分类器
 

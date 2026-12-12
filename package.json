@@ -1,6 +1,6 @@
 {
   "name": "pi-fusion-router",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "description": "Multi-model dynamic router for Pi Coding Agent powered by native decision classifiers",
   "license": "MIT",
   "type": "module",

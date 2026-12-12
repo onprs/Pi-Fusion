@@ -97,12 +97,14 @@ export interface RedecisionConfig {
 	protectThinkingSignature: boolean;
 }
 
-/** 模型健康管理配置 */
+	/** 模型健康管理配置 */
 export interface HealthConfig {
 	enabled: boolean;
 	autoFailover: boolean;
 	cooldownSeconds: number;
 	maxCooldownSeconds: number;
+	/** 单轮连续故障转移最大次数 */
+	maxFailoversPerTurn?: number;
 }
 
 /** UI 展示配置 */
@@ -230,6 +232,7 @@ export interface CandidatePoolSnapshot {
 /** 模型故障类别 */
 export type FailureCategory =
 	| "rate_limit"
+	| "quota"
 	| "unavailable"
 	| "timeout"
 	| "network"
@@ -239,6 +242,18 @@ export type FailureCategory =
 	| "context_overflow"
 	| "aborted"
 	| "unknown";
+
+/** 故障冷却作用域：单模型或整个 Provider */
+export type FailureScope = "model" | "provider";
+
+/** 边界故障转移传递给路由器的失败上下文 */
+export interface BoundaryFailoverContext {
+	failedModelKey?: string;
+	stopReason?: string;
+	errorMessage?: string;
+	attemptedModels: string[];
+	failedProviders: string[];
+}
 
 /** 模型健康状态快照 */
 export interface ModelHealthSnapshot {
@@ -250,6 +265,8 @@ export interface ModelHealthSnapshot {
 	remainingCooldownMs: number;
 	lastCategory?: FailureCategory;
 	lastSummary?: string;
+	scope?: FailureScope;
+	provider?: string;
 }
 
 /** 分类器决策输入摘要 */

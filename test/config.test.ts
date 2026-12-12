@@ -323,4 +323,15 @@ describe("config 配置系统", () => {
 		assert.equal(config.models.length, 40);
 		assert.deepEqual(warnings, []);
 	});
+
+	it("校验并钳位 health.maxFailoversPerTurn 配置项", () => {
+		const base = createDefaultConfig();
+		assert.equal(base.health.maxFailoversPerTurn, 3);
+
+		const { config: clampedHigh } = mergeAndValidateConfig(base, { health: { maxFailoversPerTurn: 99 } });
+		assert.equal(clampedHigh.health.maxFailoversPerTurn, 10);
+
+		const { config: zero } = mergeAndValidateConfig(base, { health: { maxFailoversPerTurn: 0 } });
+		assert.equal(zero.health.maxFailoversPerTurn, 0);
+	});
 });

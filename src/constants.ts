@@ -40,6 +40,9 @@ export const MAX_CLASSIFIER_TIMEOUT_MS = 15000;
 /** 健康冷却防抖窗口（毫秒） */
 export const HEALTH_DEBOUNCE_MS = 1500;
 
+/** 默认单轮最大连续故障转移次数 */
+export const DEFAULT_MAX_FAILOVERS_PER_TURN = 3;
+
 /** 自定义决策端点未指定密钥变量时依次尝试的环境变量 */
 export const CLASSIFIER_API_KEY_ENV_FALLBACKS: readonly string[] = ["CLASSIFIER_API_KEY", "TYPESAFE_API_KEY"];
 
@@ -108,6 +111,7 @@ export const DEFAULT_FUSION_ROUTER_CONFIG: FusionRouterConfig = {
 		autoFailover: true,
 		cooldownSeconds: 90,
 		maxCooldownSeconds: 900,
+		maxFailoversPerTurn: DEFAULT_MAX_FAILOVERS_PER_TURN,
 	},
 	preferences: "",
 	ui: {
@@ -218,11 +222,17 @@ export const FAILURE_PATTERNS = {
 	aborted: /\b(aborted|abort|cancelled|canceled)\b|request was aborted/i,
 	contextOverflow:
 		/context[_\s-]?length[_\s-]?exceeded|maximum context length|too many tokens|prompt is too long|context window exceeded|exceeds the context/i,
-	auth: /\b(401|403)\b|invalid[_\s-]?api[_\s-]?key|unauthorized|forbidden|authentication failed|invalid x-api-key|expired token/i,
-	missing: /\b404\b|model[_\s-]?not[_\s-]?found|does not exist|unknown model/i,
-	rateLimit: /\b429\b|rate[_\s-]?limit|too many requests|quota exceeded|resource[_\s-]?exhausted/i,
+	missing:
+		/\b404\b|model[_\s-]?not[_\s-]?found|does not exist|unknown model|is not available on the .*? plan|not supported for per-user quota/i,
+	auth:
+		/\b(401|403)\b|invalid[_\s-]?api[_\s-]?key|unauthorized|forbidden|authentication failed|invalid x-api-key|expired token|credentials may have expired|insufficient authentication scopes|oauth client is not authorized|does not have an eligible .*? plan|service_disabled|account (?:is )?(?:deactivated|suspended|disabled)|organization has been disabled/i,
+	quota:
+		/\b402\b|payment required|insufficient[_\s-]?quota|out of budget|quota[_\s-]?exceeded|exceeded (?:your )?(?:current )?quota|billing(?:_not_active)?|credit[_\s-]?balance[_\s-]?exhausted|insufficient[_\s-]?(?:balance|credits?|funds)|GoUsageLimitError|FreeUsageLimitError|Monthly usage limit reached|available balance|Monthly Google AI Ultra allowance reached|reached (?:your )?(?:monthly|weekly|daily|today's) .*?(?:allowance|limit)|rate limit exceeded(?: for model \S+)? \((?:limit: \d+ )?(?:tokens|requests|usage|allowance) per (?:month|day|week)\)|subscription_sharing_(?:usage|workplace_individual_usage)_limit_exceeded|(?:usage|spend)[_\s-]?limit[_\s-]?exceeded|"code"\s*:\s*"?1308(?![0-9])/i,
+	rateLimit: /\b429\b|rate[_\s-]?limit|too many requests|resource[_\s-]?exhausted|resourceexhausted/i,
 	timeout: /\b408\b|etimedout|timed?\s*out|deadline exceeded|request timeout/i,
-	network: /econnreset|econnrefused|enotfound|ehostunreach|eai_again|fetch failed|socket hang up|network error/i,
+	network:
+		/econnreset|econnrefused|econnaborted|epipe|enotfound|ehostunreach|eai_again|fetch failed|socket hang up|network error|connection[_\s-]?(?:error|refused|lost|closed|reset)/i,
 	parameter: /\b(400|422)\b|invalid[_\s-]?param|unsupported parameter|unrecognized request argument|invalid_request_error/i,
-	unavailable: /\b(500|502|503|504|520|521|522|523|524)\b|service unavailable|bad gateway|overloaded|capacity|internal server error/i,
+	unavailable:
+		/\b(500|502|503|504|520|521|522|523|524|525)\b|service unavailable|bad gateway|overloaded|capacity|internal server error|stream_error|upstream_error|upstream request failed/i,
 } as const;

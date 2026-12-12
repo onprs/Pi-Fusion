@@ -1,5 +1,16 @@
 # 更新日志
 
+## [0.9.0]
+
+### 新增功能
+
+- 支持在遇到配额耗尽、账单异常或认证失败等非可重试错误（如 Google AI Ultra 月度配额耗尽、`insufficient_quota`、`401`/`403`）时自动故障转移至其他健康模型或 Provider，并在达到单轮转移上限（默认 3 次，可通过 `health.maxFailoversPerTurn` 调整）或全部候选不可用时保留真实原始错误信息。
+- 健康管理新增 Provider 级冷却与 `/fusion health reset <provider>` 重置支持，共享配额或账户认证故障会自动避开同一 Provider 下的其他模型。
+
+### Bug 修复
+
+- 修复多步工具调用期间、观察模式及非可重试错误场景下自动故障转移未触发或重复选中同 Provider 失效模型的问题。
+
 ## [0.8.1]
 
 ### Bug 修复

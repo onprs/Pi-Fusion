@@ -8,6 +8,7 @@ import { registerCustomClassifierEndpoint } from "./classifier.ts";
 import { registerFusionCommands } from "./commands.ts";
 import { loadFusionRouterConfig, modelKey, removeModelFromLayer, saveConfigPatchToLayer } from "./config.ts";
 import { DEFAULT_VIRTUAL_THINKING_LEVELS } from "./constants.ts";
+import { BoundaryFailoverTracker } from "./failover.ts";
 import { ModelHealthTracker } from "./health.ts";
 import { routeRequest } from "./router.ts";
 import type { FusionRouteState, FusionRouterConfig, LoadedConfigResult, PartialFusionRouterConfig } from "./types.ts";
@@ -36,6 +37,7 @@ export default function (pi: ExtensionAPI): void {
 	let loadedConfig: LoadedConfigResult = loadFusionRouterConfig({ cwd: process.cwd() });
 	let currentCwd = process.cwd();
 	const healthTracker = new ModelHealthTracker();
+	const failoverTracker = new BoundaryFailoverTracker();
 	let lastState: FusionRouteState | undefined;
 	let registeredClassifierProviderId: string | undefined;
 
@@ -64,13 +66,17 @@ export default function (pi: ExtensionAPI): void {
 					typeof contextUsage?.tokens === "number" && contextUsage.tokens > 0
 						? contextUsage.tokens
 						: undefined;
+				const boundaryFailover =
+					request.reason === "direct" ? undefined : failoverTracker.consumePendingFailover();
 				const resolved = await routeRequest(request, {
 					modelRegistry: ctx.modelRegistry,
 					config: loadedConfig.config,
 					healthTracker,
 					usedTokens,
+					boundaryFailover,
 					onRouteResolved(info) {
 						lastState = info.state;
+						failoverTracker.recordRoutedModel(info.state.selectedModel);
 						updateRouterStatusBar(ctx, loadedConfig.config, info.state);
 						notifyRouteTransition(ctx, loadedConfig.config, {
 							selectedModel: info.state.selectedModel,
@@ -126,6 +132,7 @@ export default function (pi: ExtensionAPI): void {
 
 	// 监听会话启动，按会话工作目录加载项目级配置并恢复分支状态
 	pi.on("session_start", async (_event, ctx) => {
+		failoverTracker.resetRun();
 		reloadConfigForCwd(ctx.cwd);
 		const vm = loadedConfig.config.virtualModel;
 		lastState = readBranchRouteState(ctx, vm.provider, vm.id);
@@ -137,36 +144,68 @@ export default function (pi: ExtensionAPI): void {
 
 	// 监听会话树切换，按目标分支恢复路由状态
 	pi.on("session_tree", async (_event, ctx) => {
+		failoverTracker.resetRun();
 		const vm = loadedConfig.config.virtualModel;
 		lastState = readBranchRouteState(ctx, vm.provider, vm.id);
 		updateRouterStatusBar(ctx, loadedConfig.config, lastState);
 	});
 
-	// 监听模型选择切换，及时更新或清理状态栏
+	// 监听模型选择切换，清理未决故障转移链并更新状态栏
 	pi.on("model_select", async (_event, ctx) => {
+		failoverTracker.resetRun();
 		updateRouterStatusBar(ctx, loadedConfig.config, lastState);
 	});
 
 	// 监听会话关闭，清理状态栏与内存会话状态
 	pi.on("session_shutdown", async (_event, ctx) => {
+		failoverTracker.resetRun();
 		lastState = undefined;
 		if (ctx.hasUI) {
 			ctx.ui.setStatus("fusion-router", undefined);
 		}
 	});
 
-	// 监听物理模型最终响应：成功清除冷却，失败记录故障
+	// 新用户消息开始时清理上一轮连续故障链状态
+	pi.on("message_start", async (event) => {
+		if (event.message.role === "user") {
+			failoverTracker.onNewUserMessage();
+		}
+	});
+
+	// 监听物理模型最终响应：成功清除冷却，失败记录单模型或 Provider 级故障
 	pi.on("message_end", async (event, ctx) => {
 		const msg = event.message;
 		if (msg.role !== "assistant") return;
+		const vm = loadedConfig.config.virtualModel;
+		if (msg.api === "pi-virtual" || (msg.provider === vm.provider && msg.model === vm.id)) {
+			return;
+		}
 		const key = modelKey(msg.provider, msg.model);
 
-		if (msg.stopReason === "error") {
-			healthTracker.reportFailure(key, msg.stopReason, msg.errorMessage, loadedConfig.config.health);
-		} else if (msg.stopReason === "stop" || msg.stopReason === "toolUse" || msg.stopReason === "length") {
-			healthTracker.reportSuccess(key);
-		}
+		failoverTracker.recordAssistantOutcome({
+			modelKeyValue: key,
+			provider: msg.provider,
+			stopReason: msg.stopReason,
+			errorMessage: msg.errorMessage,
+			healthConfig: loadedConfig.config.health,
+			healthTracker,
+		});
 		updateRouterStatusBar(ctx, loadedConfig.config, lastState);
+	});
+
+	// 在 Pi 即将结束运行前拦截非可重试错误，剔除失败响应并驱动故障转移
+	pi.on("agent_before_settle", async (event, ctx) => {
+		return failoverTracker.evaluateBeforeSettle({
+			event,
+			ctx,
+			config: loadedConfig.config,
+			healthTracker,
+		});
+	});
+
+	// 运行彻底结束后重置本轮故障转移状态
+	pi.on("agent_settled", async () => {
+		failoverTracker.resetRun();
 	});
 
 	registerFusionCommands(pi, {

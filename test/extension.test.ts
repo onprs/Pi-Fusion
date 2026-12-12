@@ -1329,4 +1329,63 @@ describe("index 扩展集成与命令冒烟测试", () => {
 		assert.equal(after.some((l) => l.includes("全部健康")), true);
 		assert.equal(h.notifications.some((n) => n.includes("已重置模型健康状态: openai/gpt-4o-mini")), true);
 	});
+
+	it("Provider 级冷却在状态与健康命令中展示并支持按 Provider 名称重置", async () => {
+		const h = createHarness(root);
+		const ultra1 = makeChatModel("google-ai-ultra", "gemini-4-hydrogen");
+		const ultra2 = makeChatModel("google-ai-ultra", "gemini-4-neon");
+		const claude = makeChatModel("anthropic", "claude-opus-4-5");
+		h.ctx.modelRegistry.getAvailable = () => [ultra1, ultra2, claude];
+		h.ctx.modelRegistry.find = (p: string, id: string) =>
+			[ultra1, ultra2, claude].find((m) => m.provider === p && m.id === id);
+		await h.startSession();
+
+		for (const fn of h.handlers.get("message_end") ?? []) {
+			await fn(
+				{
+					message: {
+						role: "assistant",
+						provider: "google-ai-ultra",
+						model: "gemini-4-hydrogen",
+						stopReason: "error",
+						errorMessage: "429 Monthly Google AI Ultra allowance reached",
+					},
+				},
+				h.ctx,
+			);
+		}
+
+		await h.run("health");
+		const report = h.notifications.at(-1) ?? "";
+		assert.match(report, /google-ai-ultra\/gemini-4-hydrogen: 冷却中/);
+		assert.match(report, /google-ai-ultra\/gemini-4-neon: 冷却中/);
+		assert.match(report, /提供商冷却/);
+		assert.match(report, /anthropic\/claude-opus-4-5: 健康/);
+
+		await h.run("health reset google-ai-ultra");
+		await h.run("health");
+		const afterReset = h.notifications.at(-1) ?? "";
+		assert.match(afterReset, /google-ai-ultra\/gemini-4-hydrogen: 健康/);
+		assert.match(afterReset, /google-ai-ultra\/gemini-4-neon: 健康/);
+
+		// 虚拟模型自身报错不进入健康冷却记录
+		for (const fn of h.handlers.get("message_end") ?? []) {
+			await fn(
+				{
+					message: {
+						role: "assistant",
+						api: "pi-virtual",
+						provider: "router",
+						model: "fusion",
+						stopReason: "error",
+						errorMessage: "401 虚拟路由异常",
+					},
+				},
+				h.ctx,
+			);
+		}
+		await h.run("health");
+		const afterVirtualError = h.notifications.at(-1) ?? "";
+		assert.equal(afterVirtualError.includes("router/fusion"), false);
+	});
 });

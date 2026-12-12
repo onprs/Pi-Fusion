@@ -8,7 +8,7 @@
 - **任意规模候选池**：支持任意数量的候选模型画像，不设上限；未配置时自动发现全部已就绪的物理模型，也可在控制中心从 Pi 模型列表添加或移除。
 - **专用决策驱动**：支持 TypeSafe Jev、Cloudflare Clef、OpenAI Decisions 等专用决策模型，并支持自定义端点与备用决策链。
 - **连续任务保持与智能切换**：在连续工具执行期间默认保持当前模型；遇到连续报错、周期检查或任务切换时再评估是否升级或降级。
-- **故障冷却与自动转移**：遇到限流、超时或上游不可用时自动冷却并切换备用模型，恢复后自动重新启用。
+- **故障冷却与自动转移**：遇到限流、配额耗尽、认证异常、超时或上游不可用时自动冷却并切换备用模型（共享配额或认证异常会跳过同一 Provider 下其他模型），恢复后自动重新启用；全部不可用时保留真实原始错误信息。
 - **自动思考深度适配**：根据任务难度与各模型支持的思考档位自动选择最匹配的思考深度。
 
 ## 环境要求
@@ -85,7 +85,7 @@ pi -e ./src/index.ts --model router/fusion
 - `/fusion classifier <auto|provider/model>`：切换为自动发现或指定决策模型
 - `/fusion classifier endpoint <baseUrl|clear>`：配置或清除自定义决策端点
 - `/fusion classifier import`：导入全局分类器端点设置
-- `/fusion health [manage | reset [provider/model]]`：查看健康状态、打开控制中心的「健康」分区或重置模型冷却记录
+- `/fusion health [manage | reset [provider/model|provider]]`：查看健康状态、打开控制中心的「健康」分区或重置模型及 Provider 冷却记录
 - `/fusion mode <auto|observe|on|off>`：切换运行模式或启停路由
 - `/fusion enable` / `/fusion disable`：启用或停用动态路由
 - `/fusion reload`：重新加载配置文件

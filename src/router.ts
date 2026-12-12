@@ -28,6 +28,7 @@ import {
 	hasCompletedUserTaskShiftSignal,
 } from "./policy.ts";
 import type {
+	BoundaryFailoverContext,
 	CandidatePoolSnapshot,
 	ClassifierDecision,
 	FusionRouteState,
@@ -58,6 +59,8 @@ export interface RouteDependencies {
 	healthTracker: ModelHealthTracker;
 	/** 可选：来自 ctx.getContextUsage()?.tokens 的精确上下文已用 Token 数 */
 	usedTokens?: number;
+	/** 可选：由 agent_before_settle 边界钩子驱动的故障转移上下文 */
+	boundaryFailover?: BoundaryFailoverContext;
 	onRouteResolved?: (info: {
 		route: ModelRoute<FusionRouteState>;
 		state: FusionRouteState;
@@ -226,24 +229,53 @@ export async function routeRequest(
 		};
 	}
 
-	// 2. 自动重试分支：上报失败、触发冷却并切换健康备用模型
-	if (request.reason === "retry") {
-		const failedModel = request.failed?.model;
-		const failedKey = failedModel ? modelKey(failedModel.provider, failedModel.id) : currentModelKey;
-		const attempted = new Set<string>(prevState?.attemptedModels ?? []);
+	// 2. 自动重试或边界故障转移分支：上报失败、触发单模型/Provider 级冷却并切换健康备用模型
+	const failoverInput = request.reason === "retry"
+		? {
+				failedKey: request.failed?.model
+					? modelKey(request.failed.model.provider, request.failed.model.id)
+					: currentModelKey,
+				stopReason: request.failed?.message.stopReason,
+				errorMessage: request.failed?.message.errorMessage,
+				hasMessage: Boolean(request.failed),
+				attemptedModels: prevState?.attemptedModels ?? [],
+				failedProviders: [] as string[],
+			}
+		: deps.boundaryFailover
+			? {
+					failedKey: deps.boundaryFailover.failedModelKey ?? currentModelKey,
+					stopReason: deps.boundaryFailover.stopReason,
+					errorMessage: deps.boundaryFailover.errorMessage,
+					hasMessage: Boolean(deps.boundaryFailover.stopReason || deps.boundaryFailover.errorMessage),
+					attemptedModels: [
+						...(prevState?.attemptedModels ?? []),
+						...deps.boundaryFailover.attemptedModels,
+					],
+					failedProviders: deps.boundaryFailover.failedProviders,
+				}
+			: undefined;
+
+	if (failoverInput) {
+		const failedKey = failoverInput.failedKey;
+		const attempted = new Set<string>(failoverInput.attemptedModels);
 		if (failedKey) attempted.add(failedKey);
+		const failedProviders = new Set<string>(failoverInput.failedProviders);
 
 		let failureSummary = "上游请求失败";
 		let isContextOverflow = false;
-		if (failedKey && request.failed) {
+		if (failedKey && failoverInput.hasMessage) {
 			const reported = healthTracker.reportFailure(
 				failedKey,
-				request.failed.message.stopReason,
-				request.failed.message.errorMessage,
+				failoverInput.stopReason,
+				failoverInput.errorMessage,
 				config.health,
 			);
 			failureSummary = reported.classification.summary;
 			isContextOverflow = reported.classification.category === "context_overflow";
+			if (reported.classification.scope === "provider") {
+				const failedProvider = parseModelKey(failedKey)?.provider;
+				if (failedProvider) failedProviders.add(failedProvider);
+			}
 		}
 
 		// 若因上下文超限且 Pi 已执行 compaction 后重试，可优先保持原模型或更大窗口模型
@@ -253,9 +285,15 @@ export async function routeRequest(
 			if (same) nextCandidate = same;
 		}
 		if (!nextCandidate && config.health.autoFailover) {
-			// 先找未尝试过的健康且上下文安全模型
-			nextCandidate = pickDefaultOrFallbackCandidate(pool.contextSafe, config, attempted)
-				?? pickDefaultOrFallbackCandidate(pool.healthy, config, attempted);
+			const excludedKeys = new Set<string>(attempted);
+			for (const candidate of pool.allResolved) {
+				if (failedProviders.has(candidate.profile.provider)) {
+					excludedKeys.add(candidate.key);
+				}
+			}
+			// 先找未尝试过且未触发 Provider 级冷却的健康且上下文安全模型
+			nextCandidate = pickDefaultOrFallbackCandidate(pool.contextSafe, config, excludedKeys)
+				?? pickDefaultOrFallbackCandidate(pool.healthy, config, excludedKeys);
 		}
 		if (!nextCandidate) {
 			nextCandidate = findCandidateByKey(pool, failedKey)
@@ -279,6 +317,7 @@ export async function routeRequest(
 			reason: nextCandidate.key !== failedKey
 				? `${failedKey ?? "原模型"} ${failureSummary}，故障转移至 ${nextCandidate.key}`
 				: `继续重试 ${nextCandidate.key}`,
+			nextTaskSummary: prevState?.taskSummary ?? extractCurrentTaskSummary(request),
 			decidedAtTurnStep: prevState?.decidedAtTurnStep ?? 0,
 			continuationSteps: prevState?.continuationSteps ?? 0,
 			consecutiveToolErrors: prevState?.consecutiveToolErrors ?? 0,
@@ -424,7 +463,10 @@ export async function routeRequest(
 		}
 
 		// 当前模型已不可用或超出窗口，主动回退到健康候选
-		const replacement = pickDefaultOrFallbackCandidate(pool.contextSafe, config) ?? pool.allResolved[0]!;
+		const excludeCurrent = currentModelKey ? new Set([currentModelKey]) : undefined;
+		const replacement = pickDefaultOrFallbackCandidate(pool.contextSafe, config, excludeCurrent)
+			?? pickDefaultOrFallbackCandidate(pool.contextSafe, config)
+			?? pool.allResolved[0]!;
 		const thinkingLevel = resolveThinkingLevel({
 			physicalModel: replacement.model,
 			profile: replacement.profile,

@@ -594,4 +594,185 @@ describe("router 核心路由引擎", () => {
 		assert.notEqual(res.state?.lastDecision.trigger, "fallback");
 		assert.match(res.state?.lastDecision.reason ?? "", /仅有 1 个可用候选模型/);
 	});
+
+	it("Google AI Ultra 月度配额耗尽时跳过同 Provider 其他模型并转移到其他 Provider", async () => {
+		const ultraHydrogen = makeChatModel("google-ai-ultra", "gemini-4-hydrogen");
+		const ultraNeon = makeChatModel("google-ai-ultra", "gemini-4-neon");
+		const claude = makeChatModel("anthropic", "claude-sonnet-4-5");
+		const cfg = createDefaultConfig();
+		cfg.models = [
+			{ provider: "google-ai-ultra", id: "gemini-4-hydrogen", enabled: true, priority: 95, costTier: "premium", specialty: "deep" },
+			{ provider: "google-ai-ultra", id: "gemini-4-neon", enabled: true, priority: 90, costTier: "balanced", specialty: "fast" },
+			{ provider: "anthropic", id: "claude-sonnet-4-5", enabled: true, priority: 80, costTier: "balanced", specialty: "coding" },
+		];
+		const tracker = new ModelHealthTracker();
+
+		const res = await routeRequest(
+			{
+				model: makeVirtualModel(),
+				thinkingLevel: "medium",
+				reason: "retry",
+				failed: {
+					model: ultraHydrogen,
+					thinkingLevel: "medium",
+					message: {
+						role: "assistant",
+						content: [],
+						api: "openai-responses",
+						provider: "google-ai-ultra",
+						model: "gemini-4-hydrogen",
+						usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+						stopReason: "error",
+						errorMessage: "429 You've reached your monthly Google AI Ultra allowance in third-party apps.",
+						timestamp: 10,
+					},
+				},
+				messages: [{ role: "user", content: "修复配置加载问题", timestamp: 1 }],
+			},
+			{
+				modelRegistry: {
+					getAvailable: () => [ultraHydrogen, ultraNeon, claude],
+					find: (p, id) => [ultraHydrogen, ultraNeon, claude].find((m) => m.provider === p && m.id === id),
+					hasConfiguredAuth: () => true,
+					findOfType: () => undefined,
+					getAvailableOfType: async () => [],
+					classify: async () => {
+						throw new Error("not used");
+					},
+				},
+				config: cfg,
+				healthTracker: tracker,
+			},
+		);
+
+		assert.equal(res.model.provider, "anthropic");
+		assert.equal(res.model.id, "claude-sonnet-4-5");
+		assert.equal(tracker.isAvailable("google-ai-ultra/gemini-4-neon", cfg.health), false);
+		assert.equal(res.state?.lastDecision.trigger, "failover");
+	});
+
+	it("boundaryFailover 在 user（含 observe/sticky）与 continuation 分支均能正确故障转移", async () => {
+		const ultraHydrogen = makeChatModel("google-ai-ultra", "gemini-4-hydrogen");
+		const ultraNeon = makeChatModel("google-ai-ultra", "gemini-4-neon");
+		const claude = makeChatModel("anthropic", "claude-sonnet-4-5");
+		const cfg = createDefaultConfig();
+		cfg.mode = "observe";
+		cfg.defaultModel = "google-ai-ultra/gemini-4-hydrogen";
+		cfg.redecision.redecideOnTaskShift = false;
+		cfg.models = [
+			{ provider: "google-ai-ultra", id: "gemini-4-hydrogen", enabled: true, priority: 95, costTier: "premium", specialty: "deep" },
+			{ provider: "google-ai-ultra", id: "gemini-4-neon", enabled: true, priority: 90, costTier: "balanced", specialty: "fast" },
+			{ provider: "anthropic", id: "claude-sonnet-4-5", enabled: true, priority: 80, costTier: "balanced", specialty: "coding" },
+		];
+		const tracker = new ModelHealthTracker();
+		const registry = {
+			getAvailable: () => [ultraHydrogen, ultraNeon, claude],
+			find: (p: string, id: string) => [ultraHydrogen, ultraNeon, claude].find((m) => m.provider === p && m.id === id),
+			hasConfiguredAuth: () => true,
+			findOfType: () => undefined,
+			getAvailableOfType: async () => [],
+			classify: async () => {
+				throw new Error("not used");
+			},
+		};
+
+		// 即使在 observe 且关闭 redecideOnTaskShift 时，boundaryFailover 也必须转移到健康 Provider
+		const userRes = await routeRequest(
+			{
+				model: makeVirtualModel(),
+				thinkingLevel: "medium",
+				reason: "user",
+				messages: [{ role: "user", content: "分析性能瓶颈", timestamp: 1 }],
+			},
+			{
+				modelRegistry: registry,
+				config: cfg,
+				healthTracker: tracker,
+				boundaryFailover: {
+					failedModelKey: "google-ai-ultra/gemini-4-hydrogen",
+					stopReason: "error",
+					errorMessage: "429 Monthly Google AI Ultra allowance reached",
+					attemptedModels: ["google-ai-ultra/gemini-4-hydrogen"],
+					failedProviders: ["google-ai-ultra"],
+				},
+			},
+		);
+
+		assert.equal(userRes.model.provider, "anthropic");
+		assert.equal(userRes.model.id, "claude-sonnet-4-5");
+		assert.equal(userRes.state?.lastDecision.trigger, "failover");
+		assert.deepEqual(userRes.state?.attemptedModels, [
+			"google-ai-ultra/gemini-4-hydrogen",
+			"anthropic/claude-sonnet-4-5",
+		]);
+
+		// continuation 分支收到 boundaryFailover 时同样跳过已失败模型并保留步数统计
+		const prevState: FusionRouteState = {
+			version: 1,
+			selectedModel: "anthropic/claude-sonnet-4-5",
+			thinkingLevel: "medium",
+			decidedAtTurnStep: 1,
+			continuationSteps: 2,
+			consecutiveToolErrors: 0,
+			attemptedModels: ["anthropic/claude-sonnet-4-5"],
+			lastDecision: {
+				model: "anthropic/claude-sonnet-4-5",
+				thinkingLevel: "medium",
+				reason: "init",
+				trigger: "user_initial",
+				timestamp: 1,
+			},
+		};
+		const openaiBackup = makeChatModel("openai", "gpt-5");
+		cfg.models.push({ provider: "openai", id: "gpt-5", enabled: true, priority: 75, costTier: "balanced", specialty: "coding" });
+		registry.getAvailable = () => [ultraHydrogen, ultraNeon, claude, openaiBackup];
+		registry.find = (p: string, id: string) => [ultraHydrogen, ultraNeon, claude, openaiBackup].find((m) => m.provider === p && m.id === id);
+
+		const contRes = await routeRequest(
+			{
+				model: makeVirtualModel(),
+				thinkingLevel: "medium",
+				reason: "continuation",
+				state: prevState,
+				messages: [
+					{ role: "user", content: "读取文件并修改", timestamp: 1 },
+					{
+						role: "assistant",
+						content: [{ type: "toolCall", id: "t1", name: "read", arguments: {} }],
+						api: "openai-responses",
+						provider: "anthropic",
+						model: "claude-sonnet-4-5",
+						usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+						stopReason: "toolUse",
+						timestamp: 2,
+					},
+					{
+						role: "toolResult",
+						toolCallId: "t1",
+						toolName: "read",
+						content: [{ type: "text", text: "ok" }],
+						isError: false,
+						timestamp: 3,
+					},
+				],
+			},
+			{
+				modelRegistry: registry,
+				config: cfg,
+				healthTracker: tracker,
+				boundaryFailover: {
+					failedModelKey: "anthropic/claude-sonnet-4-5",
+					stopReason: "error",
+					errorMessage: "401 Unauthorized",
+					attemptedModels: ["anthropic/claude-sonnet-4-5"],
+					failedProviders: ["anthropic"],
+				},
+			},
+		);
+
+		assert.equal(contRes.model.provider, "openai");
+		assert.equal(contRes.model.id, "gpt-5");
+		assert.equal(contRes.state?.lastDecision.trigger, "failover");
+		assert.equal(contRes.state?.continuationSteps, 2);
+	});
 });
