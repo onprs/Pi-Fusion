@@ -63,7 +63,7 @@ Pi-Fusion 通过 `pi.registerVirtualModel` 注册虚拟模型（默认 `router/f
 1. 手动模式（`config.models` 非空或 `autoDiscover` 为 `false`）使用配置中 `enabled` 的模型，否则从 `getAvailable()` 自动发现全部物理模型（排除 `pi-virtual`）。候选池不设数量上限。控制中心「模型」分区的「添加模型」列出不在候选池中的已认证物理模型，选中后按家族启发式生成画像并通过 `buildModelChangePatch` 写入（自动发现状态下先写入当前发现结果）；选中模型按 Del 或在编辑面板选择「移除」可删除该模型。
 2. 仅保留已认证的物理模型，并用家族启发式补全空的 `specialty` 与上下文参数。
 3. 过滤冷却中的模型；全部冷却时保留全量兜底。
-4. 按已用 Token 过滤上下文窗口不足的模型；全部不足时保留健康列表交给 Pi 原生 Compaction。
+4. 按已用 Token 过滤上下文窗口不足的模型（预留输出空间上限对齐 Pi 默认 Compaction 预留 `16384`，避免大输出上限模型在常规上下文占比下被过早排除；`getContextUsage().tokens === null` 或消息列表含压缩摘要时自动跳过压缩前旧 `assistant.usage`）；全部不足时保留健康列表交给 Pi 原生 Compaction。
 5. 决策候选不设上限：`forDecision` 为全部健康且上下文安全的候选。
 
 ## 路由状态机
@@ -87,15 +87,16 @@ Pi 仅在可重试的上游错误（`isRetryableAssistantError`）或上下文�
 
 路由器收到 `reason === "retry"` 或 `deps.boundaryFailover` 后统一执行故障转移分支：
 
-1. 用失败消息的 `stopReason` / `errorMessage` 更新健康表（含 Provider 级作用域判定）。
-2. 上下文溢出时保持原模型。
+1. 用失败消息的 `stopReason` / `errorMessage` 更新健康表（若当前尝试已由 `message_end` 或 `agent_before_settle` 上报冷却，则复用归类结果避免重试退避后重复计次）。
+2. 上下文溢出或截断响应（`stopReason === "length"`）经压缩后重试时保持原模型，且同模型恢复不触发切换通知。
 3. 开启 `autoFailover` 时排除 `attemptedModels` 与已发生 Provider 级失败的整个 Provider，从健康且上下文安全的候选中选取下一个模型，触发类型记为 `failover`。
 
 ### `continuation`
 
 默认保持当前模型并原样返回 `request.state`。以下情况重新决策：
 
-- 当前模型进入冷却或不再满足上下文容量：直接切换到默认 / 回退模型，触发类型记为 `failover`。
+- 当前模型进入冷却或从可用候选中移除：直接切换到健康备用模型，触发类型记为 `failover`。
+- 当前模型仍健康但超出其硬性上下文窗口：仅在存在可安全容纳当前上下文的更大窗口模型时切换，触发类型记为 `fallback`；未超出窗口或无更大窗口模型时保持当前模型，临界由 Pi 原生 Compaction 处理。
 - 本轮尾部连续工具错误达到 `redecideOnConsecutiveToolErrors`。
 - 自上次决策起的步数达到 `periodicReviewSteps`。
 - `stickyDuringToolLoop` 为 `false`。
@@ -107,10 +108,10 @@ Pi 仅在可重试的上游错误（`isRetryableAssistantError`）或上下文�
 ### `user`
 
 - 首次决策：调用分类器选择模型与思考强度。
-- 后续消息：`redecideOnTaskShift` 关闭时保持当前模型；开启时调用分类器，并经过切换收益门控决定是否切换。
+- 后续消息：`redecideOnTaskShift` 关闭时，只要当前模型健康且未超硬性窗口（或无严格更大且安全的替代模型）即保持当前模型，存在更大安全替代模型时直接按 `fallback` 切换；开启时调用分类器，并经过与硬性窗口/替代可用性对齐的 `switch_benefit` 门控决定是否切换。
 - 仅有 1 个可用候选时跳过分类器。
-- 分类器不可用、超时或置信度不足时回退到当前健康模型或默认模型，触发类型记为 `fallback`。
-- `observe` 模式记录分类器推荐，实际派发默认模型。
+- 分类器不可用、超时或置信度不足时：若当前健康模型仍可保持则保持原模型（`sticky_hold`），存在更大安全窗口替代时触发容量 `fallback`，否则回退到默认或高优先级安全模型。
+- `observe` 模式记录分类器推荐，实际优先保持当前健康且可容纳的模型，否则派发默认模型。
 
 ## 健康管理
 

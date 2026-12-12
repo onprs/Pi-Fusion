@@ -3,6 +3,7 @@ import type { ModelRoute, ModelRouteRequest } from "@earendil-works/pi-coding-ag
 import {
 	buildCandidatePool,
 	estimateUsedTokensFromMessages,
+	fitsContextWindow,
 	isManualPool,
 	pickDefaultOrFallbackCandidate,
 	pickDirectCandidate,
@@ -17,7 +18,7 @@ import {
 } from "./classifier.ts";
 import { modelKey, parseModelKey } from "./config.ts";
 import { resolveThinkingLevel } from "./effort.ts";
-import type { ModelHealthTracker } from "./health.ts";
+import { classifyModelFailure, type ModelHealthTracker } from "./health.ts";
 import {
 	countTrailingToolErrors,
 	countTurnAssistantSteps,
@@ -61,6 +62,8 @@ export interface RouteDependencies {
 	usedTokens?: number;
 	/** 可选：由 agent_before_settle 边界钩子驱动的故障转移上下文 */
 	boundaryFailover?: BoundaryFailoverContext;
+	/** 可选：本次尝试已在 message_end 上报健康冷却的模型键，避免重试退避后重复计次 */
+	alreadyReportedFailureKey?: string;
 	onRouteResolved?: (info: {
 		route: ModelRoute<FusionRouteState>;
 		state: FusionRouteState;
@@ -170,6 +173,74 @@ function findCandidateByKey(
 		?? pool.healthy.find((c) => c.key === normalized);
 }
 
+/** 仅在池中存在严格更大且通过上下文安全检查的替代模型时返回容量替代候选 */
+function pickLargerSafeReplacement(params: {
+	pool: CandidatePoolSnapshot;
+	currentCandidate: ResolvedCandidate | undefined;
+	config: FusionRouterConfig;
+	usedTokens: number | undefined;
+}): ResolvedCandidate | undefined {
+	const { pool, currentCandidate, config, usedTokens } = params;
+	if (!currentCandidate || currentCandidate.contextWindow <= 0) return undefined;
+	if (pool.excludedByContext.length >= pool.healthy.length) return undefined;
+	const largerCandidates = pool.contextSafe.filter(
+		(c) =>
+			c.key !== currentCandidate.key &&
+			c.contextWindow > currentCandidate.contextWindow &&
+			fitsContextWindow(usedTokens, c.contextWindow, c.maxTokens),
+	);
+	return pickDefaultOrFallbackCandidate(largerCandidates, config);
+}
+
+/** 构造容量回退路由结果（非故障转移）并通知观察者 */
+function resolveCapacityFallbackRoute(params: {
+	request: ModelRouteRequest<FusionRouteState>;
+	currentCandidate: ResolvedCandidate;
+	replacement: ResolvedCandidate;
+	config: FusionRouterConfig;
+	decidedAtTurnStep: number;
+	continuationSteps: number;
+	consecutiveToolErrors: number;
+	nextTaskSummary?: string;
+	onRouteResolved?: RouteDependencies["onRouteResolved"];
+}): ModelRoute<FusionRouteState> {
+	const {
+		request,
+		currentCandidate,
+		replacement,
+		config,
+		decidedAtTurnStep,
+		continuationSteps,
+		consecutiveToolErrors,
+		nextTaskSummary,
+		onRouteResolved,
+	} = params;
+	const thinkingLevel = resolveThinkingLevel({
+		physicalModel: replacement.model,
+		profile: replacement.profile,
+		requestedThinkingLevel: request.thinkingLevel,
+		thinkingMode: config.thinkingMode,
+	});
+	const finalized = finalizeRouteResult({
+		request,
+		selectedCandidate: replacement,
+		thinkingLevel,
+		trigger: "fallback",
+		reason: `当前模型 ${currentCandidate.key} 上下文超出窗口，切换至 ${replacement.key}`,
+		nextTaskSummary,
+		decidedAtTurnStep,
+		continuationSteps,
+		consecutiveToolErrors,
+		attemptedModels: [replacement.key],
+	});
+	onRouteResolved?.({
+		...finalized,
+		switchedFrom: currentCandidate.key,
+		trigger: "fallback",
+	});
+	return finalized.route;
+}
+
 /** 执行一次完整虚拟模型路由决策 */
 export async function routeRequest(
 	request: ModelRouteRequest<FusionRouteState>,
@@ -181,7 +252,7 @@ export async function routeRequest(
 		?? (request.previous ? modelKey(request.previous.model.provider, request.previous.model.id) : undefined);
 
 	const usedTokens =
-		typeof deps.usedTokens === "number" && deps.usedTokens > 0
+		typeof deps.usedTokens === "number" && Number.isFinite(deps.usedTokens) && deps.usedTokens >= 0
 			? deps.usedTokens
 			: estimateUsedTokensFromMessages(request.messages);
 	const pool = buildCandidatePool({
@@ -264,23 +335,26 @@ export async function routeRequest(
 		let failureSummary = "上游请求失败";
 		let isContextOverflow = false;
 		if (failedKey && failoverInput.hasMessage) {
-			const reported = healthTracker.reportFailure(
-				failedKey,
-				failoverInput.stopReason,
-				failoverInput.errorMessage,
-				config.health,
-			);
-			failureSummary = reported.classification.summary;
-			isContextOverflow = reported.classification.category === "context_overflow";
-			if (reported.classification.scope === "provider") {
+			const classification =
+				deps.alreadyReportedFailureKey === failedKey
+					? classifyModelFailure(failoverInput.stopReason, failoverInput.errorMessage)
+					: healthTracker.reportFailure(
+							failedKey,
+							failoverInput.stopReason,
+							failoverInput.errorMessage,
+							config.health,
+						).classification;
+			failureSummary = classification.summary;
+			isContextOverflow = classification.category === "context_overflow";
+			if (classification.scope === "provider") {
 				const failedProvider = parseModelKey(failedKey)?.provider;
 				if (failedProvider) failedProviders.add(failedProvider);
 			}
 		}
 
-		// 若因上下文超限且 Pi 已执行 compaction 后重试，可优先保持原模型或更大窗口模型
+		// 若因上下文超限或截断响应且 Pi 已执行 compaction 后重试，优先保持原模型
 		let nextCandidate: ResolvedCandidate | undefined;
-		if (isContextOverflow && failedKey) {
+		if ((isContextOverflow || failoverInput.stopReason === "length") && failedKey) {
 			const same = findCandidateByKey(pool, failedKey);
 			if (same) nextCandidate = same;
 		}
@@ -325,7 +399,7 @@ export async function routeRequest(
 		});
 		onRouteResolved?.({
 			...finalized,
-			switchedFrom: failedKey,
+			switchedFrom: failedKey && failedKey !== nextCandidate.key ? failedKey : undefined,
 			trigger,
 		});
 		return finalized.route;
@@ -335,12 +409,19 @@ export async function routeRequest(
 	const trailingErrors = countTrailingToolErrors(request);
 	const turnAssistantSteps = countTurnAssistantSteps(request);
 	const currentCandidate = findCandidateByKey(pool, currentModelKey);
-	const currentIsHealthyAndSafe = currentCandidate !== undefined
-		&& pool.contextSafe.some((c) => c.key === currentCandidate.key);
+	const currentIsHealthy = currentCandidate !== undefined
+		&& pool.healthy.some((c) => c.key === currentCandidate.key);
+	const currentFitsHardWindow = currentCandidate !== undefined
+		&& (!usedTokens || usedTokens <= 0 || currentCandidate.contextWindow <= 0 || usedTokens <= currentCandidate.contextWindow);
+	const largerSafeReplacement = currentIsHealthy && !currentFitsHardWindow
+		? pickLargerSafeReplacement({ pool, currentCandidate, config, usedTokens })
+		: undefined;
+	const hasLargerSafeReplacement = largerSafeReplacement !== undefined;
+	const currentCanHold = currentIsHealthy && (currentFitsHardWindow || !hasLargerSafeReplacement);
 
 	if (request.reason === "continuation") {
-		// 若当前模型仍健康且符合上下文窗口，检查 Sticky 策略
-		if (currentIsHealthyAndSafe && currentCandidate) {
+		// 当前模型仍健康且（未超硬性窗口或无更大安全窗口模型）时保持 Sticky，临界由 Pi 原生 Compaction 处理
+		if (currentCanHold && currentCandidate) {
 			const policyEval = evaluateContinuationPolicy({
 				request,
 				config,
@@ -462,9 +543,24 @@ export async function routeRequest(
 			return finalized.route;
 		}
 
-		// 当前模型已不可用或超出窗口，主动回退到健康候选
+		// 若当前模型仍健康但超出硬性上下文窗口且存在更大安全窗口替代模型，按容量回退（非故障转移）
+		if (currentIsHealthy && currentCandidate && largerSafeReplacement) {
+			return resolveCapacityFallbackRoute({
+				request,
+				currentCandidate,
+				replacement: largerSafeReplacement,
+				config,
+				decidedAtTurnStep: turnAssistantSteps,
+				continuationSteps: turnAssistantSteps,
+				consecutiveToolErrors: trailingErrors,
+				onRouteResolved,
+			});
+		}
+
+		// 当前模型已冷却、停用或不可用，触发故障转移至健康候选
 		const excludeCurrent = currentModelKey ? new Set([currentModelKey]) : undefined;
 		const replacement = pickDefaultOrFallbackCandidate(pool.contextSafe, config, excludeCurrent)
+			?? pickDefaultOrFallbackCandidate(pool.healthy, config, excludeCurrent)
 			?? pickDefaultOrFallbackCandidate(pool.contextSafe, config)
 			?? pool.allResolved[0]!;
 		const thinkingLevel = resolveThinkingLevel({
@@ -478,7 +574,7 @@ export async function routeRequest(
 			selectedCandidate: replacement,
 			thinkingLevel,
 			trigger: "failover",
-			reason: `原模型 ${currentModelKey ?? "未知"} 不可用或窗口不足，切换至 ${replacement.key}`,
+			reason: `原模型 ${currentModelKey ?? "未知"} 不可用，故障转移至 ${replacement.key}`,
 			decidedAtTurnStep: turnAssistantSteps,
 			continuationSteps: turnAssistantSteps,
 			consecutiveToolErrors: trailingErrors,
@@ -496,8 +592,21 @@ export async function routeRequest(
 	const taskSummary = extractCurrentTaskSummary(request);
 	const isFirstDecision = prevState === undefined && request.previous === undefined;
 
-	// 当配置关闭了新消息重决策、且当前模型仍可用时，保持现有模型避免破坏缓存
-	if (!isFirstDecision && !config.redecision.redecideOnTaskShift && currentIsHealthyAndSafe && currentCandidate) {
+	// 当配置关闭了新消息重决策、且当前模型仍健康时，保持现有模型或仅在存在更大安全窗口模型时按容量回退
+	if (!isFirstDecision && !config.redecision.redecideOnTaskShift && currentIsHealthy && currentCandidate) {
+		if (!currentCanHold && largerSafeReplacement) {
+			return resolveCapacityFallbackRoute({
+				request,
+				currentCandidate,
+				replacement: largerSafeReplacement,
+				config,
+				decidedAtTurnStep: 0,
+				continuationSteps: 0,
+				consecutiveToolErrors: 0,
+				nextTaskSummary: taskSummary,
+				onRouteResolved,
+			});
+		}
 		const stickyThinking = prevState?.thinkingLevel
 			?? request.previous?.thinkingLevel
 			?? resolveThinkingLevel({
@@ -531,7 +640,7 @@ export async function routeRequest(
 		consecutiveToolErrors: 0,
 		currentModelKey,
 		currentThinkingLevel: prevState?.thinkingLevel ?? request.previous?.thinkingLevel,
-		includeSwitchBenefit: !isFirstDecision && currentIsHealthyAndSafe,
+		includeSwitchBenefit: !isFirstDecision && currentCanHold,
 	});
 
 	let chosenCandidate: ResolvedCandidate | undefined;
@@ -544,7 +653,7 @@ export async function routeRequest(
 			decision,
 			currentModelKey,
 			isFirstDecision,
-			currentIsHealthyAndSafe,
+			currentIsHealthyAndSafe: currentCanHold,
 			minConfidence: config.classifier.minConfidence,
 			minSwitchBenefitConfidence: config.redecision.minSwitchBenefitConfidence,
 		});
@@ -552,7 +661,7 @@ export async function routeRequest(
 		if (matched && gate.meetsConfidence && gate.switchAllowed) {
 			chosenCandidate = matched;
 			reason = `Classifier (${decision.classifierModelKey}) 推荐 ${matched.key} (置信度 ${Math.round(decision.selectedModelConfidence * 100)}%)`;
-		} else if (currentIsHealthyAndSafe && currentCandidate) {
+		} else if (currentCanHold && currentCandidate) {
 			chosenCandidate = currentCandidate;
 			chosenTrigger = "sticky_hold";
 			reason = "分类器置信度或切换收益未达阈值，保持当前模型";
@@ -561,7 +670,7 @@ export async function routeRequest(
 
 	// observe 模式：记录分类器推荐结果，但实际派发默认模型（或当前健康模型）
 	if (config.mode === "observe") {
-		const observeTarget = (currentIsHealthyAndSafe ? currentCandidate : undefined)
+		const observeTarget = (currentCanHold ? currentCandidate : undefined)
 			?? pickDefaultOrFallbackCandidate(pool.contextSafe, config)
 			?? pool.allResolved[0]!;
 		const thinkingLevel = resolveThinkingLevel({
@@ -591,16 +700,25 @@ export async function routeRequest(
 	}
 
 	if (!chosenCandidate) {
-		chosenCandidate = (currentIsHealthyAndSafe ? currentCandidate : undefined)
-			?? pickDefaultOrFallbackCandidate(pool.contextSafe, config)
-			?? pool.allResolved[0]!;
-		const singleCandidate = pool.forDecision.length <= 1;
-		if (!decision && !singleCandidate) chosenTrigger = "fallback";
-		reason = decision
-			? `回退至 ${chosenCandidate.key}`
-			: singleCandidate
-				? `仅有 1 个可用候选模型，使用 ${chosenCandidate.key}`
-				: `分类器不可用或超时，回退至 ${chosenCandidate.key}`;
+		if (currentCanHold && currentCandidate) {
+			chosenCandidate = currentCandidate;
+			chosenTrigger = "sticky_hold";
+			reason = decision ? "分类器未建议切换，保持当前模型" : "保持当前健康模型";
+		} else if (currentIsHealthy && currentCandidate && largerSafeReplacement) {
+			chosenCandidate = largerSafeReplacement;
+			chosenTrigger = "fallback";
+			reason = `当前模型 ${currentCandidate.key} 上下文超出窗口，切换至 ${largerSafeReplacement.key}`;
+		} else {
+			chosenCandidate = pickDefaultOrFallbackCandidate(pool.contextSafe, config)
+				?? pool.allResolved[0]!;
+			const singleCandidate = pool.forDecision.length <= 1;
+			if (!decision && !singleCandidate) chosenTrigger = "fallback";
+			reason = decision
+				? `回退至 ${chosenCandidate.key}`
+				: singleCandidate
+					? `仅有 1 个可用候选模型，使用 ${chosenCandidate.key}`
+					: `分类器不可用或超时，回退至 ${chosenCandidate.key}`;
+		}
 	}
 
 	const thinkingLevel = resolveThinkingLevel({

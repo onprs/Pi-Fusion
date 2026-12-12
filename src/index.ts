@@ -4,6 +4,7 @@ import {
 	VIRTUAL_MODEL_STATE_ENTRY,
 	type VirtualModelStateData,
 } from "@earendil-works/pi-coding-agent";
+import { estimateUsedTokensFromMessages } from "./catalog.ts";
 import { registerCustomClassifierEndpoint } from "./classifier.ts";
 import { registerFusionCommands } from "./commands.ts";
 import { loadFusionRouterConfig, modelKey, removeModelFromLayer, saveConfigPatchToLayer } from "./config.ts";
@@ -65,15 +66,20 @@ export default function (pi: ExtensionAPI): void {
 				const usedTokens =
 					typeof contextUsage?.tokens === "number" && contextUsage.tokens > 0
 						? contextUsage.tokens
-						: undefined;
+						: contextUsage?.tokens === null
+							? estimateUsedTokensFromMessages(request.messages, { ignoreAssistantUsage: true })
+							: undefined;
 				const boundaryFailover =
 					request.reason === "direct" ? undefined : failoverTracker.consumePendingFailover();
+				const alreadyReportedFailureKey =
+					request.reason === "direct" ? undefined : failoverTracker.consumeReportedFailureKey();
 				const resolved = await routeRequest(request, {
 					modelRegistry: ctx.modelRegistry,
 					config: loadedConfig.config,
 					healthTracker,
 					usedTokens,
 					boundaryFailover,
+					alreadyReportedFailureKey,
 					onRouteResolved(info) {
 						lastState = info.state;
 						failoverTracker.recordRoutedModel(info.state.selectedModel);

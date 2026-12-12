@@ -75,22 +75,56 @@ export function discoverCandidatesFromRegistry(
 	});
 }
 
-/** 从会话消息末尾估算已用上下文 Token 数 */
-export function estimateUsedTokensFromMessages(messages: readonly Message[]): number {
+const COMPACTION_SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:";
+
+function isCompactionSummaryMessage(msg: Message): boolean {
+	if (msg.role !== "user") return false;
+	if (typeof msg.content === "string") {
+		return msg.content.startsWith(COMPACTION_SUMMARY_PREFIX);
+	}
+	if (Array.isArray(msg.content)) {
+		const first = msg.content[0];
+		return first?.type === "text" && first.text.startsWith(COMPACTION_SUMMARY_PREFIX);
+	}
+	return false;
+}
+
+/** 从会话消息末尾估算已用上下文 Token 数（自动跳过压缩前残留的 assistant usage） */
+export function estimateUsedTokensFromMessages(
+	messages: readonly Message[],
+	options?: { ignoreAssistantUsage?: boolean },
+): number {
+	let compactionTimestamp: number | undefined;
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const msg = messages[i];
-		if (!msg) continue;
-		if (msg.role === "assistant" && msg.usage) {
-			const usage = msg.usage;
-			if (typeof usage.totalTokens === "number" && usage.totalTokens > 0) {
-				return usage.totalTokens;
+		if (msg && isCompactionSummaryMessage(msg)) {
+			if (typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp)) {
+				compactionTimestamp = msg.timestamp;
 			}
-			const summed = (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
-			if (summed > 0) return summed;
+			break;
 		}
 	}
 
-	// 若尚未收到 assistant usage，按字符数粗略估算（约 4 字符 / token）
+	if (!options?.ignoreAssistantUsage) {
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const msg = messages[i];
+			if (!msg) continue;
+			if (msg.role === "assistant" && msg.stopReason !== "aborted" && msg.stopReason !== "error" && msg.usage) {
+				// Compaction 保留的最近消息可能带有压缩前旧 usage（时间戳早于或等于摘要），跳过以免误判超窗
+				if (compactionTimestamp !== undefined && typeof msg.timestamp === "number" && msg.timestamp <= compactionTimestamp) {
+					continue;
+				}
+				const usage = msg.usage;
+				if (typeof usage.totalTokens === "number" && usage.totalTokens > 0) {
+					return usage.totalTokens;
+				}
+				const summed = (usage.input ?? 0) + (usage.output ?? 0) + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+				if (summed > 0) return summed;
+			}
+		}
+	}
+
+	// 若尚未收到压缩后 assistant usage，按当前消息内容字符数粗略估算（约 4 字符 / token）
 	let totalChars = 0;
 	for (const msg of messages) {
 		if (typeof msg.content === "string") {
@@ -99,6 +133,9 @@ export function estimateUsedTokensFromMessages(messages: readonly Message[]): nu
 			for (const block of msg.content) {
 				if (block.type === "text") totalChars += block.text.length;
 				else if (block.type === "thinking") totalChars += block.thinking.length;
+				else if (block.type === "toolCall") {
+					totalChars += block.name.length + JSON.stringify(block.arguments ?? {}).length;
+				}
 			}
 		}
 	}
@@ -112,7 +149,8 @@ export function fitsContextWindow(
 	maxTokens: number,
 ): boolean {
 	if (!usedTokens || usedTokens <= 0 || contextWindow <= 0) return true;
-	const reserve = maxTokens > 0 ? maxTokens : 4096;
+	// 对齐 Pi 默认 Compaction 预留空间（16384），避免大输出上限（如 64K）过早排除大窗口模型
+	const reserve = Math.min(maxTokens > 0 ? maxTokens : 4096, 16_384);
 	const headroom = Math.max(2048, Math.ceil(contextWindow * 0.05));
 	return usedTokens + reserve + headroom <= contextWindow;
 }

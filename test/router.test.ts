@@ -775,4 +775,416 @@ describe("router 核心路由引擎", () => {
 		assert.equal(contRes.state?.lastDecision.trigger, "failover");
 		assert.equal(contRes.state?.continuationSteps, 2);
 	});
+
+	it("健康模型在 continuation 与关闭 redecideOnTaskShift 时即使上下文接近窗口上限也不误报故障转移", async () => {
+		const model512k = makeChatModel("provider-a", "gemini-512k", { contextWindow: 512_000, maxTokens: 65_535 });
+		const model1m = makeChatModel("provider-b", "gemini-1m", { contextWindow: 1_000_000, maxTokens: 65_535 });
+		const cfg = createDefaultConfig();
+		cfg.redecision.redecideOnTaskShift = false;
+		cfg.models = [
+			{ provider: "provider-a", id: "gemini-512k", enabled: true, priority: 50, costTier: "balanced", specialty: "coding" },
+			{ provider: "provider-b", id: "gemini-1m", enabled: true, priority: 60, costTier: "premium", specialty: "deep" },
+		];
+
+		const prevState: FusionRouteState = {
+			version: 1,
+			selectedModel: "provider-a/gemini-512k",
+			thinkingLevel: "xhigh",
+			decidedAtTurnStep: 0,
+			continuationSteps: 0,
+			consecutiveToolErrors: 0,
+			attemptedModels: ["provider-a/gemini-512k"],
+			lastDecision: {
+				model: "provider-a/gemini-512k",
+				thinkingLevel: "xhigh",
+				reason: "init",
+				trigger: "user_initial",
+				timestamp: 1,
+			},
+		};
+
+		const registry = {
+			getAvailable: () => [model512k, model1m],
+			find: (p: string, id: string) => [model512k, model1m].find((m) => m.provider === p && m.id === id),
+			hasConfiguredAuth: () => true,
+			findOfType: () => undefined,
+			getAvailableOfType: async () => [],
+			classify: async () => {
+				throw new Error("not used");
+			},
+		};
+
+		// 1. 490K <= 512K（即使超过 fitsContextWindow 软阈值），continuation 保持原模型且复用 state 引用，不触发 failover
+		const events: string[] = [];
+		const contNearLimit = await routeRequest(
+			{
+				model: makeVirtualModel(),
+				thinkingLevel: "xhigh",
+				reason: "continuation",
+				state: prevState,
+				previous: { model: model512k, thinkingLevel: "xhigh" },
+				messages: [{ role: "user", content: "继续执行工具调用", timestamp: 1 }],
+			},
+			{
+				modelRegistry: registry,
+				config: cfg,
+				healthTracker: new ModelHealthTracker(),
+				usedTokens: 490_000,
+				onRouteResolved: (info) => events.push(info.trigger),
+			},
+		);
+		assert.equal(contNearLimit.model.provider, "provider-a");
+		assert.equal(contNearLimit.state, prevState);
+		assert.deepEqual(events, ["sticky_hold"]);
+
+		// 2. user 请求且 redecideOnTaskShift=false 时同样保持当前健康模型并复用 state 引用
+		const userEvents: string[] = [];
+		const userNearLimit = await routeRequest(
+			{
+				model: makeVirtualModel(),
+				thinkingLevel: "xhigh",
+				reason: "user",
+				state: prevState,
+				previous: { model: model512k, thinkingLevel: "xhigh" },
+				messages: [{ role: "user", content: "继续下一句", timestamp: 2 }],
+			},
+			{
+				modelRegistry: registry,
+				config: cfg,
+				healthTracker: new ModelHealthTracker(),
+				usedTokens: 490_000,
+				onRouteResolved: (info) => userEvents.push(info.trigger),
+			},
+		);
+		assert.equal(userNearLimit.model.provider, "provider-a");
+		assert.equal(userNearLimit.state, prevState);
+		assert.deepEqual(userEvents, ["sticky_hold"]);
+
+		// 3. 真正超出模型硬性窗口（520K > 512K）且存在更大窗口模型时，按容量 fallback 切换，不触发 failover
+		const contOverHardLimit = await routeRequest(
+			{
+				model: makeVirtualModel(),
+				thinkingLevel: "xhigh",
+				reason: "continuation",
+				state: prevState,
+				previous: { model: model512k, thinkingLevel: "xhigh" },
+				messages: [{ role: "user", content: "继续执行", timestamp: 1 }],
+			},
+			{
+				modelRegistry: registry,
+				config: cfg,
+				healthTracker: new ModelHealthTracker(),
+				usedTokens: 520_000,
+			},
+		);
+		assert.equal(contOverHardLimit.model.provider, "provider-b");
+		assert.equal(contOverHardLimit.state?.lastDecision.trigger, "fallback");
+		assert.notEqual(contOverHardLimit.state?.lastDecision.trigger, "failover");
+
+		// 4. 原模型真正进入冷却不可用时，continuation 仍准确触发 failover 切换至健康候选
+		const cooledTracker = new ModelHealthTracker();
+		cooledTracker.reportFailure("provider-a/gemini-512k", "error", "429 Too Many Requests", cfg.health);
+		const contCooled = await routeRequest(
+			{
+				model: makeVirtualModel(),
+				thinkingLevel: "xhigh",
+				reason: "continuation",
+				state: prevState,
+				previous: { model: model512k, thinkingLevel: "xhigh" },
+				messages: [{ role: "user", content: "继续执行", timestamp: 1 }],
+			},
+			{
+				modelRegistry: registry,
+				config: cfg,
+				healthTracker: cooledTracker,
+			},
+		);
+		assert.equal(contCooled.model.provider, "provider-b");
+		assert.equal(contCooled.state?.lastDecision.trigger, "failover");
+	});
+
+	it("全员超窗时 user（redecideOnTaskShift=false/observe/fallback）与 continuation 均保持大窗口模型", async () => {
+		const model512k = makeChatModel("provider-a", "gemini-512k", { contextWindow: 512_000, maxTokens: 65_535 });
+		const model200k = makeChatModel("provider-b", "claude-200k", { contextWindow: 200_000, maxTokens: 64_000 });
+		const cfg = createDefaultConfig();
+		cfg.defaultModel = "provider-b/claude-200k";
+		cfg.redecision.redecideOnTaskShift = false;
+		cfg.models = [
+			{ provider: "provider-a", id: "gemini-512k", enabled: true, priority: 50, costTier: "balanced", specialty: "long" },
+			{ provider: "provider-b", id: "claude-200k", enabled: true, priority: 90, costTier: "premium", specialty: "deep" },
+		];
+		const registry = {
+			getAvailable: () => [model512k, model200k],
+			find: (p: string, id: string) => [model512k, model200k].find((m) => m.provider === p && m.id === id),
+			hasConfiguredAuth: () => true,
+			findOfType: () => undefined,
+			getAvailableOfType: async () => [],
+			classify: async () => {
+				throw new Error("not used");
+			},
+		};
+		const prevState: FusionRouteState = {
+			version: 1,
+			selectedModel: "provider-a/gemini-512k",
+			thinkingLevel: "high",
+			decidedAtTurnStep: 0,
+			continuationSteps: 0,
+			consecutiveToolErrors: 0,
+			attemptedModels: ["provider-a/gemini-512k"],
+			lastDecision: {
+				model: "provider-a/gemini-512k",
+				thinkingLevel: "high",
+				reason: "init",
+				trigger: "user_initial",
+				timestamp: 1,
+			},
+		};
+
+		// 520K 超出全部模型窗口时，不应切回 priority 更高但窗口更小的 200K 默认模型
+		for (const reason of ["continuation", "user"] as const) {
+			const res = await routeRequest(
+				{
+					model: makeVirtualModel(),
+					thinkingLevel: "high",
+					reason,
+					state: prevState,
+					previous: { model: model512k, thinkingLevel: "high" },
+					messages: [{ role: "user", content: "继续", timestamp: 2 }],
+				},
+				{ modelRegistry: registry, config: cfg, healthTracker: new ModelHealthTracker(), usedTokens: 520_000 },
+			);
+			assert.equal(res.model.id, "gemini-512k");
+			assert.equal(res.state, prevState);
+		}
+
+		// observe 与 redecideOnTaskShift=true（无分类器/单候选）也保持 512K 模型且 trigger 为 sticky_hold
+		const observeCfg = { ...cfg, mode: "observe" as const, redecision: { ...cfg.redecision, redecideOnTaskShift: true } };
+		const observeRes = await routeRequest(
+			{
+				model: makeVirtualModel(),
+				thinkingLevel: "high",
+				reason: "user",
+				state: prevState,
+				previous: { model: model512k, thinkingLevel: "high" },
+				messages: [{ role: "user", content: "观察", timestamp: 3 }],
+			},
+			{ modelRegistry: registry, config: observeCfg, healthTracker: new ModelHealthTracker(), usedTokens: 520_000 },
+		);
+		assert.equal(observeRes.model.id, "gemini-512k");
+
+		const redecideCfg = { ...cfg, redecision: { ...cfg.redecision, redecideOnTaskShift: true } };
+		const userFallbackEvents: string[] = [];
+		const fallbackRes = await routeRequest(
+			{
+				model: makeVirtualModel(),
+				thinkingLevel: "high",
+				reason: "user",
+				state: prevState,
+				previous: { model: model512k, thinkingLevel: "high" },
+				messages: [{ role: "user", content: "继续分析", timestamp: 4 }],
+			},
+			{
+				modelRegistry: registry,
+				config: redecideCfg,
+				healthTracker: new ModelHealthTracker(),
+				usedTokens: 490_000,
+				onRouteResolved: (info) => userFallbackEvents.push(info.trigger),
+			},
+		);
+		assert.equal(fallbackRes.model.id, "gemini-512k");
+		assert.deepEqual(userFallbackEvents, ["sticky_hold"]);
+	});
+
+	it("retry 分支在 stopReason=length 或 context_overflow 保持原模型时不传递 switchedFrom 且不重复计入冷却", async () => {
+		const primary = makeChatModel("openai", "gpt-5");
+		const backup = makeChatModel("anthropic", "claude-sonnet-4-5");
+		const cfg = createDefaultConfig();
+		cfg.fallbackChain = ["anthropic/claude-sonnet-4-5"];
+		const tracker = new ModelHealthTracker();
+		let resolvedSwitchedFrom: string | undefined = "sentinel";
+
+		const lengthRetry = await routeRequest(
+			{
+				model: makeVirtualModel(),
+				thinkingLevel: "medium",
+				reason: "retry",
+				failed: {
+					model: primary,
+					thinkingLevel: "medium",
+					message: {
+						role: "assistant",
+						content: [],
+						api: "openai-responses",
+						provider: "openai",
+						model: "gpt-5",
+						usage: { input: 100, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 200, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+						stopReason: "length",
+						timestamp: 10,
+					},
+				},
+				messages: [{ role: "user", content: "继续", timestamp: 1 }],
+			},
+			{
+				modelRegistry: {
+					getAvailable: () => [primary, backup],
+					find: (p, id) => [primary, backup].find((m) => m.provider === p && m.id === id),
+					hasConfiguredAuth: () => true,
+					findOfType: () => undefined,
+					getAvailableOfType: async () => [],
+					classify: async () => {
+						throw new Error("not used");
+					},
+				},
+				config: cfg,
+				healthTracker: tracker,
+				onRouteResolved: (info) => {
+					resolvedSwitchedFrom = info.switchedFrom;
+				},
+			},
+		);
+
+		assert.equal(lengthRetry.model.id, "gpt-5");
+		assert.equal(lengthRetry.model.provider, "openai");
+		assert.equal(resolvedSwitchedFrom, undefined);
+		assert.equal(lengthRetry.state?.lastDecision.trigger, "fallback");
+
+		// 若 message_end 已对当前失败上报冷却，经过 2000ms 重试退避进入 route(retry) 时不再二次累加失败次数
+		tracker.reportFailure("openai/gpt-5", "error", "429 Too Many Requests", cfg.health);
+		assert.equal(tracker.getSnapshot("openai/gpt-5", cfg.health).consecutiveFailures, 1);
+
+		await routeRequest(
+			{
+				model: makeVirtualModel(),
+				thinkingLevel: "medium",
+				reason: "retry",
+				failed: {
+					model: primary,
+					thinkingLevel: "medium",
+					message: {
+						role: "assistant",
+						content: [],
+						api: "openai-responses",
+						provider: "openai",
+						model: "gpt-5",
+						usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+						stopReason: "error",
+						errorMessage: "429 Too Many Requests",
+						timestamp: 20,
+					},
+				},
+				messages: [{ role: "user", content: "重试", timestamp: 1 }],
+			},
+			{
+				modelRegistry: {
+					getAvailable: () => [primary, backup],
+					find: (p, id) => [primary, backup].find((m) => m.provider === p && m.id === id),
+					hasConfiguredAuth: () => true,
+					findOfType: () => undefined,
+					getAvailableOfType: async () => [],
+					classify: async () => {
+						throw new Error("not used");
+					},
+				},
+				config: cfg,
+				healthTracker: tracker,
+				alreadyReportedFailureKey: "openai/gpt-5",
+			},
+		);
+		assert.equal(tracker.getSnapshot("openai/gpt-5", cfg.health).consecutiveFailures, 1);
+	});
+
+	it("user 关闭 redecideOnTaskShift 超硬窗时直接走容量 fallback，且不把未标注窗口模型当作更大模型", async () => {
+		const model512k = makeChatModel("provider-a", "gemini-512k", { contextWindow: 512_000, maxTokens: 65_535 });
+		const model1mA = makeChatModel("provider-b", "gemini-1m-a", { contextWindow: 1_000_000, maxTokens: 65_535 });
+		const model1mB = makeChatModel("provider-c", "gemini-1m-b", { contextWindow: 1_000_000, maxTokens: 65_535 });
+		const modelUnknownWin = makeChatModel("provider-d", "unknown-win", { contextWindow: 0, maxTokens: 8_192 });
+		const cfg = createDefaultConfig();
+		cfg.redecision.redecideOnTaskShift = false;
+		cfg.models = [
+			{ provider: "provider-a", id: "gemini-512k", enabled: true, priority: 50, costTier: "balanced", specialty: "coding" },
+			{ provider: "provider-b", id: "gemini-1m-a", enabled: true, priority: 80, costTier: "premium", specialty: "deep" },
+			{ provider: "provider-c", id: "gemini-1m-b", enabled: true, priority: 70, costTier: "balanced", specialty: "general" },
+		];
+		const prevState: FusionRouteState = {
+			version: 1,
+			selectedModel: "provider-a/gemini-512k",
+			thinkingLevel: "high",
+			decidedAtTurnStep: 0,
+			continuationSteps: 0,
+			consecutiveToolErrors: 0,
+			attemptedModels: ["provider-a/gemini-512k"],
+			lastDecision: {
+				model: "provider-a/gemini-512k",
+				thinkingLevel: "high",
+				reason: "init",
+				trigger: "user_initial",
+				timestamp: 1,
+			},
+		};
+
+		let classifyCalls = 0;
+		const jev = makeClassifierModel();
+		const makeReg = (list: Model<Api>[]) => ({
+			getAvailable: () => list,
+			find: (p: string, id: string) => list.find((m) => m.provider === p && m.id === id),
+			hasConfiguredAuth: () => true,
+			findOfType: () => jev,
+			getAvailableOfType: async () => [jev],
+			classify: async (): Promise<ClassifierResult> => {
+				classifyCalls += 1;
+				throw new Error("should not call classifier");
+			},
+		});
+
+		// 1. 存在 2 个更大安全模型且 redecideOnTaskShift=false 超硬窗：不调用分类器，直接以 fallback 切至更大模型
+		const twoLargerRes = await routeRequest(
+			{
+				model: makeVirtualModel(),
+				thinkingLevel: "high",
+				reason: "user",
+				state: prevState,
+				previous: { model: model512k, thinkingLevel: "high" },
+				messages: [{ role: "user", content: "继续分析", timestamp: 2 }],
+			},
+			{ modelRegistry: makeReg([model512k, model1mA, model1mB]), config: cfg, healthTracker: new ModelHealthTracker(), usedTokens: 520_000 },
+		);
+		assert.equal(classifyCalls, 0);
+		assert.equal(twoLargerRes.model.id, "gemini-1m-a");
+		assert.equal(twoLargerRes.state?.lastDecision.trigger, "fallback");
+
+		// 2. 仅剩 1 个更大安全模型且 redecideOnTaskShift=false 超硬窗：同样标记为 fallback
+		cfg.models = cfg.models.slice(0, 2);
+		const oneLargerRes = await routeRequest(
+			{
+				model: makeVirtualModel(),
+				thinkingLevel: "high",
+				reason: "user",
+				state: prevState,
+				previous: { model: model512k, thinkingLevel: "high" },
+				messages: [{ role: "user", content: "继续分析", timestamp: 3 }],
+			},
+			{ modelRegistry: makeReg([model512k, model1mA]), config: cfg, healthTracker: new ModelHealthTracker(), usedTokens: 520_000 },
+		);
+		assert.equal(oneLargerRes.model.id, "gemini-1m-a");
+		assert.equal(oneLargerRes.state?.lastDecision.trigger, "fallback");
+
+		// 3. 仅有 contextWindow=0 的未标注窗口模型时，不视为更大安全模型，保持当前 512K 模型
+		cfg.models = [
+			{ provider: "provider-a", id: "gemini-512k", enabled: true, priority: 50, costTier: "balanced", specialty: "coding" },
+			{ provider: "provider-d", id: "unknown-win", enabled: true, priority: 90, costTier: "balanced", specialty: "unknown" },
+		];
+		const unknownRes = await routeRequest(
+			{
+				model: makeVirtualModel(),
+				thinkingLevel: "high",
+				reason: "user",
+				state: prevState,
+				previous: { model: model512k, thinkingLevel: "high" },
+				messages: [{ role: "user", content: "继续", timestamp: 4 }],
+			},
+			{ modelRegistry: makeReg([model512k, modelUnknownWin]), config: cfg, healthTracker: new ModelHealthTracker(), usedTokens: 520_000 },
+		);
+		assert.equal(unknownRes.model.id, "gemini-512k");
+		assert.equal(unknownRes.state, prevState);
+	});
 });

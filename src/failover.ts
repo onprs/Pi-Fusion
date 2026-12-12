@@ -40,9 +40,11 @@ export class BoundaryFailoverTracker {
 	private readonly attemptedInChain = new Set<string>();
 	private readonly failedProvidersInChain = new Set<string>();
 	private pendingFailover: BoundaryFailoverContext | undefined;
+	private reportedFailureKey: string | undefined;
 
 	/** 记录本次请求实际路由到的物理模型 */
 	recordRoutedModel(modelKeyValue: string): void {
+		this.reportedFailureKey = undefined;
 		if (modelKeyValue) {
 			this.attemptedInChain.add(modelKeyValue);
 		}
@@ -59,14 +61,22 @@ export class BoundaryFailoverTracker {
 	}): void {
 		const { modelKeyValue, provider, stopReason, errorMessage, healthConfig, healthTracker } = params;
 		if (stopReason === "error") {
-			const reported = healthTracker.reportFailure(modelKeyValue, stopReason, errorMessage, healthConfig);
+			let scope: "model" | "provider";
+			if (this.reportedFailureKey !== modelKeyValue) {
+				const reported = healthTracker.reportFailure(modelKeyValue, stopReason, errorMessage, healthConfig);
+				this.reportedFailureKey = modelKeyValue;
+				scope = reported.classification.scope;
+			} else {
+				scope = classifyModelFailure(stopReason, errorMessage).scope;
+			}
 			this.attemptedInChain.add(modelKeyValue);
-			if (reported.classification.scope === "provider" && provider) {
+			if (scope === "provider" && provider) {
 				this.failedProvidersInChain.add(provider);
 			}
 			return;
 		}
 		if (stopReason === "stop" || stopReason === "toolUse" || stopReason === "length") {
+			this.reportedFailureKey = undefined;
 			healthTracker.reportSuccess(modelKeyValue);
 			this.resetChain();
 		}
@@ -76,6 +86,7 @@ export class BoundaryFailoverTracker {
 	onNewUserMessage(): void {
 		this.resetChain();
 		this.pendingFailover = undefined;
+		this.reportedFailureKey = undefined;
 	}
 
 	/** 仅重置当前连续故障链（保留单次运行总故障转移计数直到 agent_settled） */
@@ -90,6 +101,7 @@ export class BoundaryFailoverTracker {
 		this.resetChain();
 		this.totalRunFailovers = 0;
 		this.pendingFailover = undefined;
+		this.reportedFailureKey = undefined;
 	}
 
 	/** 消费一次由 `agent_before_settle` 发起的边界故障转移上下文 */
@@ -97,6 +109,13 @@ export class BoundaryFailoverTracker {
 		const next = this.pendingFailover;
 		this.pendingFailover = undefined;
 		return next;
+	}
+
+	/** 读取并消费最近一次已在 `message_end` / 边界上报冷却的模型键，避免 Pi 重试退避后重复计数 */
+	consumeReportedFailureKey(): string | undefined {
+		const key = this.reportedFailureKey;
+		this.reportedFailureKey = undefined;
+		return key;
 	}
 
 	/** 返回当前状态快照（供诊断与测试使用） */
@@ -198,7 +217,10 @@ export class BoundaryFailoverTracker {
 			return { action: "ignored_non_failover_error", failedModelKey: failedKey };
 		}
 
-		healthTracker.reportFailure(failedKey, lastMsg.stopReason, lastMsg.errorMessage, config.health);
+		if (this.reportedFailureKey !== failedKey) {
+			healthTracker.reportFailure(failedKey, lastMsg.stopReason, lastMsg.errorMessage, config.health);
+			this.reportedFailureKey = failedKey;
+		}
 		this.attemptedInChain.add(failedKey);
 		if (classification.scope === "provider" && lastMsg.provider) {
 			this.failedProvidersInChain.add(lastMsg.provider);
@@ -217,7 +239,9 @@ export class BoundaryFailoverTracker {
 		const usedTokens =
 			typeof contextUsage?.tokens === "number" && contextUsage.tokens > 0
 				? contextUsage.tokens
-				: estimateUsedTokensFromMessages(event.context.llmMessages);
+				: estimateUsedTokensFromMessages(event.context.llmMessages, {
+						ignoreAssistantUsage: contextUsage?.tokens === null,
+					});
 
 		const pool = buildCandidatePool({
 			modelRegistry: ctx.modelRegistry,
